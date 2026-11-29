@@ -1,18 +1,18 @@
-# rFactor 2 Spectator Camera Pipeline (`rf2camtool`)
+# rFactor 2 Multi-Track Camera Studio (`rf2camtool`)
 
-Automated, geometry-aware trackside camera generation, hairpin-safe activation solver, and interactive WebGL 3D GMT review workflow for rFactor 2 tracks — built and validated on the **70.790 km Targa Florio '73** (*Piccolo Circuito delle Madonie*).
+Automated, geometry-aware trackside & flightpath camera generator, hairpin-safe activation solver, lowest-LOD foliage engine, and interactive WebGL 3D studio for rFactor 2 tracks (supporting both loose unpacked DevMode tracks and `.MAS`-packed Installed tracks).
 
 ---
 
 ## 1. Why This Toolchain Exists
 
-Authoring a second trackside camera set (e.g., `Groups=2` spectator eye-level) over a 70.8 km road circuit in rF2 DevMode or legacy tools has four fatal bottlenecks:
-1. **DevMode free-camera & TweakBar GUI:** Impractical for positioning ~250–300 cameras across 71 km and lacks any non-local sphere-overlap checker.
-2. **GMT Viewer:** Broken object rendering and unreliable camera save behavior.
-3. **Legacy rF1 tools (`guitarmaen AIW CAM Editor`):** Corrupt or strip modern rF2 fields (`mPostProcessPresetIndex`, `ShadowParams`, `ListenerVol`, `MinimumFOV`).
-4. **Hairpin & switchback ping-pong:** Naive placement of `ActivationRadius=25 m` spheres causes adjacent or opposite-leg road segments in tight switchbacks to intersect the same sphere, cutting back and forth mid-corner.
+Authoring trackside and moving camera sets (`Groups=1..4`) in rF2 DevMode or legacy editors has four structural bottlenecks:
+1. **DevMode free-camera & TweakBar GUI:** Slow for full-circuit placement and offers no automated line-of-sight or non-local activation sphere overlap checker.
+2. **Legacy GMT / rF1 CAM tools:** Unreliable rendering and strip modern rF2 fields (`mPostProcessPresetIndex`, `ShadowParams`, `ListenerVol`, `MinimumFOV`, nested `MovementPath` blocks).
+3. **Hairpin & switchback ping-pong:** Unchecked `ActivationRadius` spheres intersect opposite legs of tight corners or hairpins, causing abrupt mid-corner cuts.
+4. **Foliage & dense treelines:** Dense roadside trees can swallow static viewpoints or block sightlines if foliage volumes are ignored.
 
-This toolchain replaces manual free-cam hunting with **on-disk `.AIW` + `.SCN` + unencrypted `.GMT` geometry analysis**, **cyclic dynamic programming**, **mathematically verified 3-line hairpin safety**, and a **fast browser-based 2D/3D review & `overrides.json` loop**.
+`rf2camtool` solves these cleanly via **on-disk / `.MAS`-extracted `.SCN` + `.AIW` + `.GMT` analysis**, **cyclic dynamic programming**, **3-line hairpin audits**, **Centripetal Catmull-Rom `MovementPath` flightpaths**, and an **interactive 2D + Fullscreen `WASD+Q/E` 3D studio**.
 
 ---
 
@@ -20,172 +20,91 @@ This toolchain replaces manual free-cam hunting with **on-disk `.AIW` + `.SCN` +
 
 ```mermaid
 flowchart TD
-    AIW["Track .AIW\n(main branch WPs, widths, curvature)"] --> GEN["src/rf2camtool/cam_gen.py\n(Candidate Gen + LOS + DP + Hairpin Solver)"]
-    SCN["Track .SCN + Assets/GMT/*.gmt\n(ground, buildings, crowd_* billboards)"] --> GMT["src/rf2camtool/gmt.py\n(GMT3 Binary Decoder + 25 m CSR Grid)"]
-    GMT --> CACHE_G["cache/targa_geom_cache.npz\n(0.5 s load; gitignored)"]
-    CACHE_G --> GEN
-    GEN --> CACHE_C["cache/targa_candidates_cache.json\n(10,193 evaluated cands; gitignored)"]
-    OV["Optional overrides.json\n(nudges, FOV, type, flags1, act_wp)"] --> GEN
-    GEN --> CAM["Output Track .CAM\n(Group 1 preserved + Group 2 appended)"]
-    GEN --> HTML["cache/targa_group2_review.html\n(North-up 2D Map + WebGL 3D Peek)"]
-    CACHE_G --> SRV["rf2-cam-viewer --serve\n(/ + /api/mesh binary slice)"]
-    HTML --> SRV
-    SRV --> OV
+    TRK["Loose Track Dir OR Installed .MAS Dir"] --> DISC["src/rf2camtool/tracks.py\n(Layout Discovery, SearchPath, ModMgr.exe Extract)"]
+    DISC --> GMT["src/rf2camtool/gmt.py\n(GMT3 + Lowest-LOD Trees + 25 m CSR Grid)"]
+    DISC --> GEN["src/rf2camtool/cam_gen.py\n(AIW + Foliage Hints + DP + Hairpin Solver + Flightpaths)"]
+    GMT --> CACHE["cache/<slug>/geom_cache.npz & cands_cache.json\n(gitignored)"]
+    CACHE --> GEN
+    GEN --> CAM["Loose: Backup + Write .CAM\nMAS: Export cache/<slug>/export/*.cam"]
+    CACHE --> SRV["src/rf2camtool/cam_viewer.py\n(2D Flightpath Canvas + Fullscreen WASD WebGL 3D Studio)"]
+    GEN --> SRV
+    SRV -->|/api/apply & /api/regenerate| CAM
 ```
 
 ---
 
-## 3. Module & Artifact Map
+## 3. Modules & Tracked/Untracked Boundaries
 
 | File | Tracked | Responsibility |
 | :--- | :---: | :--- |
-| [`src/rf2camtool/gmt.py`](../src/rf2camtool/gmt.py) | Yes | Decodes unencrypted GMT3 binary meshes (`read_gmt_bbox`, `read_gmt_mesh`), classifies `.SCN` instances (`ground`, `buildings`, `crowds`), deduplicates `crowd_*.gmt` anchors, builds/loads `25 m` CSR spatial grid (`SpatialTrackGeometry`), provides `sample_ground_y`, `check_point_inside_building`, and 2D-DDA `is_segment_visible` / `batch_los_visible`. |
-| [`src/rf2camtool/cam_gen.py`](../src/rf2camtool/cam_gen.py) | Yes | Parses main-branch `.AIW`, detects hairpins & villages, evaluates Tier-1 crowd + Tier-2 embankment candidates at configurable eye level (`1.80 m`), runs cyclic DP (`solve_lap_coverage`), selects `StaticCam` mix + fixed FOV + `Flags1` variety, solves hairpin-safe `ActivationRadius`, writes `.CAM` with automatic `_backups/` snapshots, and runs the 3-trajectory `--audit-cam` verifier. |
-| [`src/rf2camtool/cam_viewer.py`](../src/rf2camtool/cam_viewer.py) | Yes | Emits the self-contained HTML5 Canvas + WebGL 3D peek reviewer (`write_html_review`), extracts local shaded GMT + crowd boxes (`extract_local_gmt_mesh`), and runs a `ThreadingHTTPServer` (`--serve`) serving `/` and `/api/mesh`. |
-| [`tests/test_cam_gen.py`](../tests/test_cam_gen.py) | Yes | Unit & integration tests: `.CAM` orientation math, real GMT3 decoding, synthetic 12 m hairpin clearance, full Targa `.CAM` 3-line audit, HTML North-up/compass checks, and HTTP `/api/mesh` smoke test. |
-| `cache/targa_geom_cache.npz` | **No** | Cached `SpatialTrackGeometry` (`verts`, `tris`, `n_ground_tris`, `crowd_pts`, CSR grid arrays). Rebuilt via `rf2-gmt --rebuild`. |
-| `cache/targa_candidates_cache.json` | **No** | Cached post-LOS `CandidateCam` list (`10,193` cands on Targa). Lets `--overrides` / `--target-count` / `--static-ratio` re-runs finish in `~10–16 s` instead of re-raycasting. |
-| `cache/targa_group2_review.html` | **No** | Self-contained offline/local review UI generated by `rf2-cam-gen --html-report`. |
+| [`src/rf2camtool/tracks.py`](../src/rf2camtool/tracks.py) | Yes | Discovers multi-layout loose or `.MAS` tracks, resolves `.SCN` `SearchPath=`, locates `ModMgr.exe` to extract `.SCN`/`.AIW`/`.CAM`/`.GDB`/`.GMT` cleanly (plus pure-Python reader for simple unencrypted MAS), and enforces safe export paths for `.MAS` tracks. |
+| [`src/rf2camtool/gmt.py`](../src/rf2camtool/gmt.py) | Yes | Decodes unencrypted GMT3 meshes, classifies `.SCN` instances using generic rF2 flags (`HATTarget`, `CollTarget`, `Render=False`) + non-track-specific patterns, extracts lowest-LOD 3D/billboard trees, builds 2D CSR spatial grids, and exposes `sample_ground_y`, `is_segment_visible`, `check_point_in_foliage`, and `count_foliage_hits`. |
+| [`src/rf2camtool/cam_gen.py`](../src/rf2camtool/cam_gen.py) | Yes | Parses main-branch `.AIW` with track-length-adaptive spacing, evaluates crowd & bank candidates with foliage hints, solves cyclic DP coverage for target camera count/spacing, auto-generates dolly/crane `MovementPath` flightpaths via centripetal Catmull-Rom splines, supports multi-group `Groups` bitmasks & brace-balanced `.CAM` parsing, writes `.CAM` with `_backups/`, and runs the 3-line `--audit-cam` verifier. |
+| [`src/rf2camtool/cam_viewer.py`](../src/rf2camtool/cam_viewer.py) | Yes | Renders interactive North-up 2D Canvas (with `Draw Flightpath` click/drag/insert/delete) + WebGL 3D GMT & crossed-quad tree preview + Fullscreen `WASD`/`Q`/`E`/`LShift`/`LCtrl` free-cam + Active Group banner + linked count/spacing `Regenerate` + `Apply & Save .CAM`. |
+| [`tests/test_cam_gen.py`](../tests/test_cam_gen.py) | Yes | Synthetic track, GMT3/billboard tree, MAS archive, flightpath spline, hairpin audit, and HTTP studio API test suite. |
+| `cache/<slug>/` | **No** | Extracted `.MAS` files, `geom_cache.npz`, `cands_cache.json`, generated studio HTML, and `.MAS` `.CAM` exports. |
 
 ---
 
-## 4. How It Was Developed — Verified Engine Findings & Gotchas
+## 4. Verified Engine Findings & Invariants
 
-Every coordinate, binary offset, and AIW rule below was verified directly against `TargaFlorio73`, `ADELAIDE`, and `Joesville` DevMode files:
-
-### 4.1 `.CAM` Negated Coordinates & Orientation Convention
-- **`Position` and `ActivationLocation` are negated world coordinates `(-X, -Y, -Z)`** relative to `.AIW` and `.GMT` (more negative `Y` = higher elevation).
+### 4.1 `.CAM` Negated Coordinates, Orientation & Multi-Group Bitmask
+- **`Position`, `ActivationLocation`, and `ControlPoint` store negated world coordinates `(-X, -Y, -Z)`** relative to `.AIW`/`.GMT` (more negative `Y` = higher elevation).
 - **`Orientation=(pitch, yaw, roll)`** in radians, where `d = aim_world - cam_world`:
   - `pitch = atan2(d.y, hypot(d.x, d.z))`
   - `yaw = atan2(-d.x, d.z) mod 2π`
-  - `roll = 0.0`
-- **Fixed FOV vs Auto-Zoom:** `Flags1` bit `0` (`1`) enables Auto-Zoom. Keeping bit `0` OFF holds a fixed lens at the second `Fov=(min, fov)` value while still allowing `Flags1` bit `2` (`4` = Shake), bit `3` (`8` = Handheld), or `12` (`4 + 8`).
+- **`Groups=<bitmask>`:** Bits `1, 2, 4, 8` correspond to Groups `1..4` and can be OR'd (`Groups=3` shares a camera in both Group 1 and Group 2).
+- **Fixed FOV vs Auto-Zoom:** Keeping `Flags1` bit `0` (`1`) OFF holds fixed FOV while permitting `4` (Shake), `8` (Handheld), and `12` (`4+8`).
+- **`MovementPath`:** `TrackingCam` blocks with `MovementRate=(...)` contain a nested `MovementPath { ControlPoint=(...) }` block — parsers must track `{`/`}` brace depth rather than matching `[^}]*`.
 
-### 4.2 Coordinate Handedness (rF2 Direct3D LH vs 2D Canvas vs WebGL RH)
-- **rFactor 2 world space `(X, Y-up, Z)` is Direct3D left-handed:** on Targa, **`+X = East`**, **`+Y = Up`**, and **`+Z = North`** (confirmed against `bldg_floriopolis_002.gmt`, `campo_*`, `collesano_*`, and `Targa_Florio_73_loading.jpg`).
-- **2D HTML5 Canvas (`+Y` downward):** Screen Y must **negate `Z`** (`-(z - view.cz)`) so North (`+Z`) points UP and the counter-clockwise Piccolo Circuito delle Madonie matches real Sicily geography. (Earlier un-negated `Z` inverted North–South and made the loop look clockwise.)
-- **WebGL 3D Peek (OpenGL RH):** The vertex shader transforms every world vertex via `(x, y, z) -> (x, y, -z)` (and `lookAt` transforms `eye`/`tgt` identically) so left/right turning parity in the 3D peek matches rFactor 2 in-game.
+### 4.2 Coordinate Handedness Across Renderers
+- **rF2 World `(X, Y-up, Z)` (Direct3D LH):** `+X = East`, `+Y = Up`, `+Z = North`.
+- **2D Canvas (`+Y` down):** Screen Y negates `Z` (`-(z - view.cz)`) for true North-up compass alignment.
+- **WebGL 3D Studio (OpenGL RH):** Vertex shader maps `(x, y, z) -> (x, y, -z)` and `lookAt` transforms `eye`/`tgt` identically. Camera-relative horizontal `WASD` uses forward `(fx, 0, fz)` and right `(fz, 0, -fx)` to preserve exact left/right in-game parity.
 
-### 4.3 Unencrypted GMT3 Binary Layout
-Verified `135/135` across 9 asset classes (`racesurface_*`, `terrain_*`, `vis-terrain*`, `crowd_*`, `bldg_*`, `cerda_*`, `campo_*`, `collesano_*`, `obj_*`):
-- Header offsets:
-  - `u0 = u32 @ 0` → index buffer end offset in file is **`end_off = 4 + u0`**.
-  - `bbox_min, bbox_max = 6 × f32 @ 200..224`.
-  - `nv, voff, ni, ioff = 4 × u32 @ 316..332`.
-- Note: `voff` and `ioff` carry a base offset, so compute `stride = (ioff - voff) // nv` (typically `96` bytes, XYZ in first 12 bytes) and anchor from `end_off`:
-  - `idx_size = 4 if nv > 65535 else 2`
-  - `idx_start = end_off - ni * idx_size`
-  - `vert_start = idx_start - nv * stride`
-- **Crowd billboards (`crowd_*.gmt`):** 4 quad vertices share each spectator anchor `(x, y, z)`, sitting at ground/feet level (`median -0.02 m` vs ground mesh across `497/500` hits). Adding `+1.80 m` places cameras directly at real standing eye level.
-- **SCN instances:** All `3,371` Targa instances have baked world coordinates (`Pos=` count = `0`).
+### 4.3 Unencrypted GMT3 & Collapsed Billboard Tree Decoding
+- GMT3 headers store `u0, u1 = 2×u32 @ 0..8` (`end_off = 4 + u0`), AABB `bmin, bmax @ 200..224`, `nv, voff, ni, ioff @ 316..332` (`stride = (ioff - voff) // nv`), and `nsub @ 332`.
+- **32-bit index flag (`u1 & 0x100`):** Meshes with `u1 & 0x100` use 32-bit `<u4` indices even when `nv <= 65,535`; multi-submesh meshes can keep 16-bit `<u2` indices even above `65,535` total vertices.
+- **Multi-submesh `base_vertex` table:** Both legacy (`0x374`) and DX11 (`0x3c8`) GMT3 headers store a `156`-byte-per-submesh record table starting at byte offset `888` (`0x378`), with `(s_nv=w[1], s_ni=w[3], base_v=w[6], base_i=w[8])`. When a submesh's indices are local (`< s_nv`), `base_v` is added to `idx[base_i : base_i + s_ni]`.
+- **Direct vs end-relative validation:** Evaluates direct (`4 + voff`, `4 + ioff`, handling trailing animation/footer bytes) and end-relative (`4 + u0 - ni*idx_size`, handling DX11 shifted offsets) candidates against finite bounds and the header AABB (`bbox_err < 0.05` short-circuit).
+- **Cache versioning:** `geom_cache.npz` embeds `cache_version = 2` (`GEOM_CACHE_VERSION`); older caches auto-rebuild on load.
+- **Lowest-LOD Trees:** `.SCN` tree instances with multiple `MeshFile=` LODs choose the lowest-detail mesh (largest `LODOut` / `2D`/`billboard` naming). Single high-poly 3D tree meshes are strided to `<= 4,000` triangles for preview & grid efficiency.
+- **Billboard Tree Quads:** Camera-facing billboard tree GMTs pack 4 collapsed quad vertices at each tree's ground origin and encode `(±half_width, height)` in the final 2 vertex floats (`stride >= 24`). `rf2camtool` decodes these real dimensions to drive both foliage spawn exclusion / soft LOS penalties and crossed-quad 3D preview proxies.
 
-### 4.4 `.AIW` Parsing & The `30.0 m` Cliff-Sentinel Trap
-- **Trailing `//` comments & block order:** Always strip `//...` comments before parsing, and flush waypoint blocks when a new `wp_pos=` begins (do not assume `wp_ptrs=` is last).
-- **`30.0 m` open-cliff sentinel:** On unwalled mountain cliff edges, `TARGA_FLORIO_73.AIW` sets `wp_width` (`farL`/`farR`) and `wp_dwidth` (`collL`/`collR`) to **`30.0 m`** while true drivable tarmac (`roadL`/`roadR`) is `~3.1–3.9 m`. Using raw `far_w`/`coll_w` threw candidates 32 m off cliffs and inflated `R_min` to `32.5 m`. Always clamp shoulder width with `min(far_or_coll, road + 2.5 m)`.
-- **S/F wraparound:** `wp_score` wraps mid-start-straight; always use cyclic waypoint indexing (`% N`) and cyclic arc-length distance `min(|s1 - s2|, L - |s1 - s2|)`.
-- **`wp_perp` direction:** Verified `wp_perp` points **Left** of travel (`tang × perp` has negative `Y` in Y-up coords).
-
-### 4.5 `Groups=15` Shared-Group Conflict & Existing Hairpin Bug
-- On Targa, the last `24` Group 1 cameras (`TRACKING160`–`177`, `STATIC038`–`043`, km `61.5–70.8`) were tagged `Groups=15` (firing in all 4 camera groups). `write_cam_file(..., remap_g15_to_g1=True)` automatically remaps them to `Groups=1` so Group 2 stays pure eye-level to the finish.
-- Auditing Group 1 also confirmed `TRACKING001` and `TRACKING053` (`ActivationRadius=25 m`) intersect `>= 2` disconnected waypoint runs.
-
-### 4.6 Hairpin Zero-Ping-Pong Solver & Optimization History
-- **Hairpin invariants:** Every Group 2 camera enforces:
-  1. `R_min(w) = clamped_half_w(w) + 2.5 m` (guarantees triggering across left, center, and right car lines).
-  2. `D_other(w) > R_min(w) + 4.2 m` where `D_other` is minimum 3D distance to any non-local waypoint (`|\Delta s| > 35 m` cyclic) minus its road half-width.
-  3. `R_k = min(14.0, D_other - 4.0, 0.5 * d_peer - 3.0)` clamped `>= R_min`, keeping all Group 2 spheres strictly pairwise disjoint.
-  4. **3-Line Simulator (`audit_cam_group`):** Simulates `left`, `center`, and `right` trajectories across all `14,159` waypoints, asserting `0` disconnected sphere hits, `0` overlaps, `0` missed cameras, and `0` monotonic violations (treating a single S/F-straddling sphere `seq[0] == seq[-1]` validly).
-- **Performance evolution:** Initial bounding-box raycasting over 11.5k candidates took ~5+ minutes; switching to **2D grid DDA** (`_query_ray_cells_tris` on `25 m` cells) + **2-stage coarse-to-fine outward marching** + **`targa_candidates_cache.json`** cut full candidate rebuilds to ~356 s (one-time) and subsequent parameter/override iterations to **`~9–16 s`**.
-- **Blind-crest DP bridge:** 3 tight village/blind corners totaling `140 m` (`wp 9524..9531`, `9559..9563`, `11857..11871`) have zero mutually visible handoff WPs; the DP allows a heavily penalized bridge across blind crests so `cam_k` holds until the car enters `cam_{k+1}`'s visible activation sphere.
+### 4.4 `.AIW` Guards & Hairpin Invariants
+- Strip trailing `//` comments before parsing and flush waypoint records when `wp_pos=` begins.
+- Clamp open-cliff `30.0 m` `wp_width`/`wp_dwidth` sentinels via `min(far_or_coll, road + 2.5 m)`.
+- Every placed camera enforces `R_min <= ActRadius <= min(14.0, D_other - 4.0, 0.5 * d_peer - 3.0)` and passes `left`/`center`/`right` traversal with zero disconnected sphere hits and zero monotonic violations.
 
 ---
 
-## 5. Verified Baseline Results (`TARGA_FLORIO_73.cam`)
+## 5. Studio Controls & Usage
 
-| Metric | Group 1 (Preserved) | Group 2 (Generated) |
-| :--- | :---: | :---: |
-| **Total Cameras** | `220` (`177` Tracking, `43` Static) | **`272`** (`237` Tracking, `35` Static) |
-| **`Groups=15` Remaining** | `0` (`24` remapped to `Groups=1`) | `0` |
-| **Median Height (`dy_ground` / `dy_road`)** | `—` / `+12.02 m` | **`+1.78 m`** / **`+2.54 m`** |
-| **Auto-Zoom Enabled (`Flags1 & 1`)** | `0` | **`0`** (100% fixed FOV) |
-| **`Flags1` Distribution** | `0`: 220 | **`0`: 169 · `4`: 29 · `8`: 60 · `12`: 14** |
-| **Disconnected Sphere Hits** | `2` (`TRACKING001`, `TRACKING053`) | **`0`** |
-| **Overlapping WPs (`center`)** | `0` | **`0`** |
-| **Occluded at Activation** | `0` | **`0`** |
-| **3-Line Audit (`left` / `center` / `right`)** | missed `4` / `0` / `8` | **`272/272` triggered, `0` missed, `0` monotonic violations** |
+### Interactive 2D + 3D Studio Controls
+- **Instant Zero-Arg Browser Studio & Track Picker:** Running `uv run rf2-cam-viewer` (or `launch_studio.bat`) boots immediately unloaded and opens `#trackModal` in the browser with a native OS folder picker (`/api/browse-folder`), auto-detected DevMode & Installed `.MAS` tracks (`/api/tracks`), multi-layout selection (`/api/scan-layouts`), and live studio hydration (`/api/load-track`).
+- **Active Group Switcher (`G1`–`G4`):** Color-coded top banner displays the active group and allows switching or regenerating groups `1..4`, plus per-camera `G1/G2/G3/G4` sharing checkboxes.
+- **Linked Regenerate Drawer:** Adjusting `Target Cameras` updates `Avg Spacing (m)` (`round(track_len / count)`), and adjusting spacing updates target camera count automatically.
+- **2D Flightpath Drawing:** Toggle `Draw Flightpath` (or `+ New Flightpath Cam`) to click ground-snapped anchors on the map (`> 2` points auto-smooth via centripetal Catmull-Rom splines), drag anchors, click segment midpoints to insert, right-click to delete, or snap an anchor to your current 3D free-cam position (`Snap Path Pt`).
+- **Fullscreen 3D Editor (`F`):** Toggles fullscreen WebGL preview with optional `Trees` lowest-LOD translucent layer (`<2I` opaque + tree binary `/api/mesh` payload rendered with `depthMask=false` at default `50%` opacity and a live `0%–100%` opacity slider), full `act_wp[k] -> act_wp[k+1]` car playback span, `>4 px` drag threshold on `TrackingCam`, and automatic `Free-Look` reset when exiting fullscreen, switching cameras, or pressing Play:
+  - `W/A/S/D`: Move horizontal forward/strafe left/back/strafe right
+  - `Q / E`: Fly Up / Down (`+Y` / `-Y`)
+  - `LShift` (`4x` fast) / `LCtrl` (`0.2x` slow)
+  - Left-drag: Rotate aim (`StaticCam` updates orientation directly; `TrackingCam` stays aimed at car unless `Free-Look` is toggled)
+  - Mouse wheel: Adjust `FOV` · Auto-refetches `/api/mesh` if camera flies `> 60 m` · `Undo` & `Reset` included
+- **Apply & Save `.CAM`:** Writes backup + updated `.CAM` in place for loose tracks, or exports standalone `.CAM` + `overrides.json` into `cache/<slug>/export/` for `.MAS` tracks.
 
----
-
-## 6. Usage Reference
-
-> **Note:** On Windows inside restricted sandboxes where `uv` cannot access `%APPDATA%`, substitute `.\.venv\Scripts\<cmd>.exe` (e.g. `.\.venv\Scripts\rf2-cam-gen.exe`) for `uv run <cmd>`.
+### Launch & CLI Recipes
 
 ```powershell
-# 1. Build or rebuild the 3D GMT spatial cache (writes cache/targa_geom_cache.npz)
-uv run rf2-gmt `
-  --scn "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.SCN" `
-  --gmt-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Assets\GMT" `
-  --cache "cache/targa_geom_cache.npz" --rebuild
+# Fastest: open browser studio directly & pick any ModDev / Installed .MAS / custom folder in UI
+uv run rf2-cam-viewer
 
-# 2. Generate Group 2 cameras + audit + HTML review map (add --rebuild-cands if eye-height/AIW changed)
-uv run rf2-cam-gen `
-  --track-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73" `
-  --gmt-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Assets\GMT" `
-  --cache "cache/targa_geom_cache.npz" `
-  --cand-cache "cache/targa_candidates_cache.json" `
-  --out-cam "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.cam" `
-  --html-report "cache/targa_group2_review.html"
+# Loose unpacked track via CLI (auto-discovers layout, builds cache/<slug>/geom_cache.npz)
+uv run rf2-cam-gen --track "E:\rFactor 2\ModDev\Locations\MyTrack" --group 2 --html-report "cache/studio.html"
 
-# 3. Launch local viewer + WebGL 3D GMT mesh peek server (http://127.0.0.1:8766/)
-uv run rf2-cam-viewer --serve --open
+# .MAS-packed Installed track via CLI (specify --layout if multi-layout; ModMgr.exe auto-located)
+uv run rf2-cam-gen --track "E:\rFactor 2\Installed\Locations\MyTrack" --layout LayoutName --spacing 220
 
-# 4. Apply exported overrides.json in ~16s (reuses cached geometry + candidates)
-uv run rf2-cam-gen `
-  --track-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73" `
-  --gmt-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Assets\GMT" `
-  --overrides "path/to/targa_group2_overrides.json" `
-  --out-cam "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.cam" `
-  --html-report "cache/targa_group2_review.html"
-
-# 5. Audit any .cam group standalone
-uv run rf2-cam-gen `
-  --track-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73" `
-  --audit-cam "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.cam" `
-  --group 2 --cache "cache/targa_geom_cache.npz"
-
-# 6. Run unit & integration tests
-uv run python -m unittest discover -s tests -v
+# Standalone .CAM 3-line audit
+uv run rf2-cam-gen --track "E:\rFactor 2\ModDev\Locations\MyTrack" --audit-cam "path/to/track.cam" --group 2
 ```
-
-### `overrides.json` Schema
-Exported by `targa_group2_review.html` and consumed by `rf2_cam_gen.py --overrides`:
-```json
-{
-  "cameras": {
-    "TRACKING2_014": {
-      "dx": 1.5,
-      "dy": 0.4,
-      "dz": -1.0,
-      "fov": 32.0,
-      "type": "StaticCam",
-      "flags1": 8,
-      "act_wp": 712
-    },
-    "STATIC2_005": {
-      "delete": true
-    }
-  }
-}
-```
-*(Note: `build_placed_cameras` applies `dx/dy/dz`, `fov`, `type`, `flags1`, `act_wp`, and `delete`, then recomputes `ActivationRadius` cleanly around the updated `act_wp`.)*
-
----
-
-## 7. Future Development Roadmap
-
-Ready-to-pick-up extensions for later iterations:
-1. **Blender Sector-Chunk Hero Polish:** Export a `±300 m` sector of `terrain_*` / `bldg_*` / `AIW_Spline` + Group 2 cameras to Blender (`rF2ExportTools` / `Blender-rFactor2-GMT-Importer`), tweak hero corners visually, and write back `targa_group2_overrides.json`.
-2. **One-Click Live Rebuild (`POST /api/apply`):** Add a POST endpoint to `rf2_cam_viewer.py` so clicking "Apply & Rebuild `.cam`" in the browser saves `overrides.json`, re-runs `build_placed_cameras` + `write_cam_file`, and reloads the map without switching to PowerShell.
-3. **Tree Canopy & Foliage Hints:** Optionally index `Trees_*.gmt` AABBs (or trunk cylinders) in `rf2_gmt.py` as soft occlusion penalties rather than hard stone walls so viewpoints aren't placed inside dense foliage.
-4. **Multi-Track Generalization:** Parameterize `.SCN` instance classification prefixes (currently tuned for Targa's `cerda_`/`campo_`/`collesano_`/`bldg_` naming alongside `CollTarget=True` / `HATTarget=True`) so the same pipeline works out-of-the-box on `ADELAIDE` and HRSC circuits.
-5. **Animated `MovementPath` Cameras:** Extend `PlacedCam` and `format_cam_block` to emit spline-tracked dolly/crane cameras (`MovementRate > 0` + `MovementPath` control points) along iconic straights like Floriopoli or Buonfornello.

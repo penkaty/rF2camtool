@@ -1,15 +1,18 @@
 # `rF2camtool` Repository Instructions
 
-Standalone Python package (`src/rf2camtool/`) for rFactor 2 GMT3 geometry parsing, hairpin-safe spectator `.cam` generation/auditing, and the WebGL 3D GMT peek review server.
+Standalone track-agnostic Python package (`src/rf2camtool/`) for rFactor 2 multi-track layout discovery, GMT3 geometry & lowest-LOD tree parsing, hairpin-safe spectator/flightpath `.cam` generation/auditing, and the interactive Fullscreen `WASD` WebGL 3D camera studio.
 
 - **Parent Project Space:** When opened inside `rfactor-dev/`, shared rF2 domain knowledge and skills (`rf2-tracks`, `rf2-kb`, etc.) live in [`../AGENTS.md`](../AGENTS.md) and `../.agents/skills/`.
-- **Architecture & Findings:** Read [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) before modifying GMT3 parsing, `.cam` math, or hairpin solver invariants.
+- **Architecture & Findings:** Read [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) before modifying GMT3 parsing, `.cam` math, flightpath interpolation, or hairpin solver invariants.
 
 ## Commands
-- **Standard shell:** `uv run rf2-gmt ...`, `uv run rf2-cam-gen ...`, `uv run rf2-cam-viewer --serve --open`, `uv run python -m unittest discover -s tests -v`
+- **Instant Browser Studio:** `uv run rf2-cam-viewer` (or `launch_studio.bat`) — opens browser with folder picker + auto-detected tracks
+- **Standard CLI:** `uv run rf2-gmt ...`, `uv run rf2-cam-gen --track <path> ...`, `uv run python -m unittest discover -s tests -v`
 - **Restricted sandbox** (when `uv` cannot access `%APPDATA%`): `.\.venv\Scripts\python.exe -m rf2camtool.cam_gen ...`, `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
 
 ## Key Invariants & Hygiene
-- `.CAM` `Position` and `ActivationLocation` store negated world coordinates `(-X, -Y, -Z)` relative to `.AIW`/`.GMT`; `Orientation=(pitch, yaw, 0)` points along `aim_world - cam_world`.
-- `.AIW` `wp_width`/`wp_dwidth` can contain `30.0 m` open-cliff sentinels; keep shoulder clamping and 3-line (`left`/`center`/`right`) monotonicity checks intact.
-- **Git Hygiene:** NEVER stage or commit `.venv/`, `cache/`, `_backups/`, `.env`, or binary `.npz`/`.gmt`/`.cam`/`.aiw`/`.scn`/`.dds` track assets.
+- **Track-Agnostic Repo:** Keep zero track-specific names, prefixes, or hardcoded track paths in tracked files (`src/`, `tests/`, `docs/`, `README.md`). Tests use self-contained synthetic fixtures.
+- **`.CAM` Negated Coordinates:** `Position`, `ActivationLocation`, and `ControlPoint` store negated world coordinates `(-X, -Y, -Z)` relative to `.AIW`/`.GMT`; `Orientation=(pitch, yaw, 0)` points along `aim_world - cam_world`.
+- **`.AIW` Safety:** `.AIW` `wp_width`/`wp_dwidth` can contain `30.0 m` open-cliff sentinels; keep shoulder clamping and 3-line (`left`/`center`/`right`) monotonicity checks intact.
+- **Safe Backups & `.MAS` Integrity:** Always create timestamped `.bak` files in `_backups/` before editing loose `.cam` files, and never mutate `.MAS` archives in place (`.MAS` tracks export standalone `.cam` + `overrides.json` into `cache/<slug>/export/`).
+- **Git Hygiene:** NEVER stage or commit `.venv/`, `cache/`, `_backups/`, `.env`, or binary `.npz`/`.gmt`/`.cam`/`.aiw`/`.scn`/`.dds`/`.mas` track assets.

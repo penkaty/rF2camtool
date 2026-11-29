@@ -1,17 +1,19 @@
-# `rF2camtool` — rFactor 2 Automated Spectator Camera Toolkit
+# `rF2camtool` — rFactor 2 Multi-Track Camera Studio & Generator
 
-Geometry-aware spectator camera generator, unencrypted GMT3 binary occlusion engine, hairpin-safe activation solver, and interactive 2D Canvas + WebGL 3D GMT peek viewer for rFactor 2 tracks.
+Geometry-aware spectator & flightpath camera generator, unencrypted GMT3 + `.MAS` occlusion engine, hairpin-safe activation solver, lowest-LOD tree previewer, and interactive 2D Canvas + Fullscreen `WASD` WebGL 3D camera studio for rFactor 2 tracks.
 
 ## Package Layout
 
 | Path | Tracked | Purpose |
 | :--- | :---: | :--- |
-| [`src/rf2camtool/gmt.py`](src/rf2camtool/gmt.py) | Yes | GMT3 binary mesh reader, `.SCN` instance classifier, `25 m` CSR spatial grid, ground height & 2D-DDA line-of-sight queries (`rf2-gmt`) |
-| [`src/rf2camtool/cam_gen.py`](src/rf2camtool/cam_gen.py) | Yes | Main-branch `.AIW` parser, candidate generation, cyclic DP solver, hairpin-safe `ActivationRadius` solver, `.CAM` writer & 3-line auditor (`rf2-cam-gen`) |
-| [`src/rf2camtool/cam_viewer.py`](src/rf2camtool/cam_viewer.py) | Yes | North-up 2D Canvas + WebGL 3D GMT peek review UI & `/api/mesh` local HTTP server (`rf2-cam-viewer`) |
-| [`tests/test_cam_gen.py`](tests/test_cam_gen.py) | Yes | Unit and Targa Florio integration tests |
-| [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) | Yes | Detailed architecture, verified rF2 coordinate/GMT3 findings, `overrides.json` schema, and benchmarks |
-| `cache/` | **No** | Local spatial caches (`targa_geom_cache.npz`, `targa_candidates_cache.json`) and generated HTML review map (`targa_group2_review.html`) |
+| [`src/rf2camtool/tracks.py`](src/rf2camtool/tracks.py) | Yes | Multi-track layout discovery (loose unpacked & `.MAS` archives via `ModMgr.exe`), `.SCN` `SearchPath=` resolver (`rf2_tracks`) |
+| [`src/rf2camtool/gmt.py`](src/rf2camtool/gmt.py) | Yes | Unencrypted GMT3 binary reader (`u1 & 0x100` 32-bit indices, multi-submesh `base_vertex`, AABB validation), generic `.SCN` classifier, lowest-LOD tree & billboard decoder, versioned `geom_cache.npz` & `25 m` CSR spatial grid (`rf2-gmt`) |
+| [`src/rf2camtool/cam_gen.py`](src/rf2camtool/cam_gen.py) | Yes | Main-branch `.AIW` parser, length-scaled DP solver, Catmull-Rom `MovementPath` flightpaths, hairpin-safe `ActivationRadius` solver, multi-group `.CAM` writer & 3-line auditor (`rf2-cam-gen`) |
+| [`src/rf2camtool/cam_viewer.py`](src/rf2camtool/cam_viewer.py) | Yes | Zero-arg browser track picker, interactive 2D flightpath drawer, active-group switcher, linked spacing/count regenerator, fullscreen `WASD+Q/E` WebGL 3D studio with translucent 50% tree overlay & `/api/*` server (`rf2-cam-viewer`) |
+| [`launch_studio.bat`](launch_studio.bat) | Yes | Double-clickable Windows launcher for `uv run rf2-cam-viewer` |
+| [`tests/test_cam_gen.py`](tests/test_cam_gen.py) | Yes | Track-agnostic synthetic unit & integration tests (GMT3, trees, flightpaths, MAS, HTTP studio endpoints) |
+| [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) | Yes | Architecture, verified rF2 coordinate/GMT3/billboard findings, CLI & UI guide |
+| `cache/` | **No** | Per-track local caches (`cache/<track_slug>/geom_cache.npz`, `cands_cache.json`, studio HTML, extracted `.MAS` assets & safe `.CAM` exports) |
 
 ## Setup
 
@@ -21,27 +23,28 @@ cd rF2camtool
 uv sync
 ```
 
-## CLI Quickstart
+## Quickstart (Instant Browser Studio)
 
 ```powershell
-# 1. Build or refresh the GMT3 spatial geometry cache
-uv run rf2-gmt `
-  --scn "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.SCN" `
-  --gmt-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Assets\GMT" `
-  --cache "cache/targa_geom_cache.npz" --rebuild
+# Launch the browser Camera Studio directly (or double-click launch_studio.bat):
+# Opens your browser with a native OS folder picker + auto-detected ModDev & .MAS tracks.
+uv run rf2-cam-viewer
+```
 
-# 2. Generate Group 2 spectator cameras + audit + interactive HTML review map
-uv run rf2-cam-gen `
-  --track-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73" `
-  --gmt-dir "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Assets\GMT" `
-  --out-cam "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\TargaFlorio73\Targa_Florio_73\TARGA_FLORIO_73.cam" `
-  --html-report "cache/targa_group2_review.html"
+## CLI Recipes (Optional Direct Track Run)
 
-# 3. Launch the 2D/3D WebGL GMT peek viewer (http://127.0.0.1:8766/)
-uv run rf2-cam-viewer --serve --open
+```powershell
+# 1. Pre-load a specific loose or .MAS track into the studio
+uv run rf2-cam-viewer --track "E:\SteamLibrary\steamapps\common\rFactor 2\ModDev\Locations\<TrackName>"
 
-# 4. Run unit & integration tests
+# 2. Generate cameras via CLI (auto-scales count from track length; .MAS exports go safely to cache/<slug>/export/)
+uv run rf2-cam-gen --track "<path-to-track-folder>" --group 2 --spacing 220 --flightpath-style dolly --flightpath-ratio 0.12 --html-report "cache/studio.html"
+
+# 3. Audit an existing .CAM group across left / center / right trajectories
+uv run rf2-cam-gen --track "<path-to-track-folder>" --audit-cam "<path-to-file>.cam" --group 2
+
+# 4. Run unit & integration tests (synthetic fixtures; no game installation needed)
 uv run python -m unittest discover -s tests -v
 ```
 
-See [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) for full engine findings, `overrides.json` schema, and the roadmap (Blender sector-chunk export, live `POST /api/apply` web rebuild, multi-track generalization, animated `MovementPath` cameras).
+See [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) for verified coordinate math, GMT3 billboard channel findings, fullscreen `WASD+Q/E` controls, flightpath spline editing, and safe `.MAS` export behavior.
