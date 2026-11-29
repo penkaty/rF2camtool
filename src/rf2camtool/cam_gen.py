@@ -1,0 +1,1205 @@
+"""Spectator eye-level Group 2 camera generator, hairpin-safe activation solver, and .cam auditor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from rf2camtool import gmt as rf2_gmt
+from rf2camtool.cam_viewer import write_html_review
+
+
+@dataclass
+class AIWTrack:
+    pts: np.ndarray        # (N, 3) world X, Y-up, Z
+    perp: np.ndarray       # (N, 3) unit left vector
+    normal: np.ndarray     # (N, 3)
+    width: np.ndarray      # (N, 4) roadL, roadR, farL, farR
+    dwidth: np.ndarray     # (N, 4) collL, collR, cutL, cutR
+    tang: np.ndarray       # (N, 3) unit tangent along driving dir
+    lat_left: np.ndarray   # (N, 3) horizontal unit left vector
+    s: np.ndarray          # (N,) cumulative arc length from wp 0 (m)
+    total_len: float       # closed-loop length (m)
+    kappa: np.ndarray      # (N,) signed horizontal curvature (1/m)
+    is_hairpin: np.ndarray # (N,) bool: tight corner / foldback zone
+
+
+@dataclass
+class CandidateCam:
+    cid: int
+    wp_idx: int
+    side: int              # +1 left, -1 right, 0 crowd
+    tier: str              # "crowd" or "bank"
+    pos: np.ndarray        # (3,) world pos (with eye height)
+    ground_y: float
+    dy_road: float
+    horiz_dist: float
+    vis_start_rel: int     # <= 0 relative to wp_idx
+    vis_end_rel: int       # >= 0 relative to wp_idx
+    vis_span_m: float
+    score: float
+    valid_act_rels: list[int]  # relative WP offsets in [vis_start_rel, 0] safe from hairpins
+
+
+@dataclass
+class PlacedCam:
+    name: str
+    cam_type: str          # "TrackingCam" or "StaticCam"
+    group: int
+    pos: np.ndarray        # (3,) world
+    aim: np.ndarray        # (3,) world
+    act_pos: np.ndarray    # (3,) world
+    act_radius: float
+    act_wp: int
+    seg_start_wp: int
+    seg_end_wp: int
+    fov_min: float
+    fov_max: float
+    flags1: int
+    tracking_rate: float
+    tier: str
+    dy_ground: float
+    dy_road: float
+    horiz_dist: float
+    vis_span_m: float
+    hairpin_clearance: float
+    is_hairpin: bool
+    is_village: bool
+
+
+def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
+    """Parse main-branch (wp_branchID=0) geometry from an rF2 .AIW file."""
+    wps: list[list[float]] = []
+    perps: list[list[float]] = []
+    normals: list[list[float]] = []
+    widths: list[list[float]] = []
+    dwidths: list[list[float]] = []
+    cur: dict = {}
+
+    def flush() -> None:
+        if "pos" in cur and cur.get("branch", 0) == 0:
+            wps.append(cur["pos"])
+            perps.append(cur.get("perp", [1.0, 0.0, 0.0]))
+            normals.append(cur.get("normal", [0.0, 1.0, 0.0]))
+            widths.append(cur.get("width", [3.5, 3.5, 4.0, 4.0]))
+            dwidths.append(cur.get("dwidth", [4.0, 4.0, 0.0, 0.0]))
+
+    with aiw_path.open("r", encoding="latin-1", errors="replace") as fh:
+        for raw in fh:
+            s = raw.split("//")[0].strip()
+            if not s:
+                continue
+            if s.startswith("wp_pos="):
+                flush()
+                cur = {"pos": [float(v) for v in s.split("=")[1].strip("()").split(",")[:3]]}
+            elif s.startswith("wp_branchID="):
+                cur["branch"] = int(s.split("=")[1].strip("()").split(",")[0])
+            elif s.startswith("wp_perp="):
+                cur["perp"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:3]]
+            elif s.startswith("wp_normal="):
+                cur["normal"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:3]]
+            elif s.startswith("wp_width="):
+                cur["width"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:4]]
+            elif s.startswith("wp_dwidth="):
+                cur["dwidth"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:4]]
+        flush()
+
+    pts = np.asarray(wps, dtype=np.float64)
+    perp = np.asarray(perps, dtype=np.float64)
+    normal = np.asarray(normals, dtype=np.float64)
+    width = np.asarray(widths, dtype=np.float64)
+    dwidth = np.asarray(dwidths, dtype=np.float64)
+    n = len(pts)
+    if n < 10:
+        raise ValueError(f"AIW main branch too short ({n} WPs): {aiw_path}")
+
+    # Arc length around closed loop
+    seg_fwd = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1)
+    s_arr = np.concatenate([[0.0], np.cumsum(seg_fwd[:-1])])
+    total_len = float(seg_fwd.sum())
+
+    # Smooth tangent and horizontal unit-left vector
+    tang = np.roll(pts, -2, axis=0) - np.roll(pts, 2, axis=0)
+    tang_norm = np.linalg.norm(tang, axis=1, keepdims=True)
+    tang = tang / np.maximum(tang_norm, 1e-6)
+
+    # In Y-up coords, left vector in XZ from tangent (tx, tz) is (tz, 0, -tx)
+    # Check alignment with wp_perp and use normalized horizontal wp_perp
+    lat = perp.copy()
+    lat[:, 1] = 0.0
+    lat_n = np.linalg.norm(lat, axis=1, keepdims=True)
+    fallback_lat = np.column_stack([tang[:, 2], np.zeros(n), -tang[:, 0]])
+    fb_n = np.linalg.norm(fallback_lat, axis=1, keepdims=True)
+    fallback_lat = fallback_lat / np.maximum(fb_n, 1e-6)
+    lat = np.where(lat_n > 1e-4, lat / np.maximum(lat_n, 1e-6), fallback_lat)
+
+    # Signed horizontal curvature over 20 m chord
+    t_fwd = np.roll(tang, -2, axis=0)
+    t_bwd = np.roll(tang, 2, axis=0)
+    dt_xz = np.column_stack([t_fwd[:, 0] - t_bwd[:, 0], t_fwd[:, 2] - t_bwd[:, 2]])
+    # Signed projection onto lat
+    kappa = (dt_xz[:, 0] * lat[:, 0] + dt_xz[:, 1] * lat[:, 2]) / 20.0
+
+    # Mark hairpin zones: sustained curvature OR fold-back within 48 m with |ds| > 35 m
+    is_hp = np.abs(kappa) > 0.022
+    # Coarse fold-back check every WP via 40 m grid or sliding check
+    # Check window [i+8 .. i+180] (~40 m .. 900 m ahead)
+    for i in range(0, n, 2):
+        idx_ahead = (np.arange(i + 8, i + 180)) % n
+        d = np.linalg.norm(pts[idx_ahead] - pts[i], axis=1)
+        if float(d.min()) < 48.0:
+            is_hp[max(0, i - 6) : min(n, i + 12)] = True
+    # Dilate hairpin mask by +-6 WPs (30 m)
+    hp_dil = is_hp.copy()
+    for shift in range(-6, 7):
+        hp_dil |= np.roll(is_hp, shift)
+
+    return AIWTrack(
+        pts=pts,
+        perp=perp,
+        normal=normal,
+        width=width,
+        dwidth=dwidth,
+        tang=tang,
+        lat_left=lat,
+        s=s_arr,
+        total_len=total_len,
+        kappa=kappa,
+        is_hairpin=hp_dil,
+    )
+
+
+def cyclic_ds(s1: float | np.ndarray, s2: float | np.ndarray, total_len: float) -> float | np.ndarray:
+    d = np.abs(s1 - s2)
+    return np.minimum(d, total_len - d)
+
+
+def compute_rf2_orientation(cam_world: np.ndarray, aim_world: np.ndarray) -> tuple[float, float, float]:
+    """Compute rF2 (pitch, yaw, roll) radians from world camera & aim positions."""
+    d = aim_world - cam_world
+    horiz = float(math.hypot(d[0], d[2]))
+    pitch = float(math.atan2(d[1], max(horiz, 1e-6)))
+    yaw = float(math.atan2(-d[0], d[2]) % (2.0 * math.pi))
+    return pitch, yaw, 0.0
+
+
+def compute_nonlocal_clearance(
+    pos: np.ndarray,
+    center_wp: int,
+    track: AIWTrack,
+    local_arc_guard: float = 35.0,
+) -> float:
+    """Minimum 3D distance from pos to any non-local track edge (minus clamped road half-width)."""
+    ds = cyclic_ds(track.s, float(track.s[center_wp]), track.total_len)
+    mask = ds > local_arc_guard
+    if not np.any(mask):
+        return 999.0
+    d_center = np.linalg.norm(track.pts[mask] - pos[None, :], axis=1)
+    road_max = np.maximum(track.width[mask, 0], track.width[mask, 1])
+    far_max = np.maximum(track.width[mask, 2], track.width[mask, 3])
+    half_w = np.minimum(far_max, road_max + 2.5)
+    return float(np.min(d_center - half_w))
+
+
+def parse_existing_cam_blocks(cam_path: Path) -> tuple[str, list[tuple[str, str, str]]]:
+    """Parse header and (cam_type, name, raw_block_text) entries from a .cam file."""
+    text = cam_path.read_text(encoding="latin-1", errors="replace")
+    m = re.search(r"^(TrackingCam|StaticCam|LocalCam)=", text, re.M)
+    header = text[: m.start()] if m else "//[[gMa1.002f (c)2016    ]] [[            ]]\n"
+    pattern = re.compile(r"((?:TrackingCam|StaticCam|LocalCam)=([^\s{]+)\s*\{[^}]*\})", re.S)
+    blocks: list[tuple[str, str, str]] = []
+    for match in pattern.finditer(text):
+        full = match.group(1)
+        ctype = full.split("=", 1)[0]
+        cname = match.group(2)
+        blocks.append((ctype, cname, full))
+    return header, blocks
+
+
+def extract_group1_positions_world(blocks: list[tuple[str, str, str]]) -> np.ndarray:
+    pts: list[list[float]] = []
+    for _, _, body in blocks:
+        gm = re.search(r"Groups=(\d+)", body)
+        if not gm or not (int(gm.group(1)) & 1):
+            continue
+        pm = re.search(r"Position=\(([^)]+)\)", body)
+        if pm:
+            pts.append([-float(x) for x in pm.group(1).split(",")])
+    return np.asarray(pts, dtype=np.float64) if pts else np.empty((0, 3), dtype=np.float64)
+
+
+def detect_village_mask(track: AIWTrack, geom: rf2_gmt.SpatialTrackGeometry) -> np.ndarray:
+    """Detect waypoints surrounded by nearby building/wall geometry."""
+    n = len(track.pts)
+    mask = np.zeros(n, dtype=bool)
+    b_min = geom.tri_min[geom.n_ground_tris :]
+    b_max = geom.tri_max[geom.n_ground_tris :]
+    if len(b_min) == 0:
+        return mask
+    b_centers = 0.5 * (b_min + b_max)
+    # Sample every 5 WPs (25 m)
+    for i in range(0, n, 5):
+        p = track.pts[i]
+        near = (
+            (np.abs(b_centers[:, 0] - p[0]) < 28.0)
+            & (np.abs(b_centers[:, 2] - p[2]) < 28.0)
+            & (np.abs(b_centers[:, 1] - p[1]) < 14.0)
+        )
+        if int(np.sum(near)) >= 12:
+            mask[max(0, i - 3) : min(n, i + 4)] = True
+    return mask
+
+
+def generate_candidates(
+    track: AIWTrack,
+    geom: rf2_gmt.SpatialTrackGeometry,
+    g1_world_pos: np.ndarray,
+    village_mask: np.ndarray,
+    eye_height: float = 1.80,
+) -> list[CandidateCam]:
+    """Generate and 3D-raycast Tier-1 crowd + Tier-2 embankment spectator candidates."""
+    n = len(track.pts)
+    raw_specs: list[tuple[int, int, str, np.ndarray, float, float]] = []
+
+    # --- Tier 1: Crowd-anchored candidates ---
+    if len(geom.crowd_pts) > 0:
+        cpts = geom.crowd_pts
+        best_wi = np.empty(len(cpts), dtype=np.int32)
+        best_d = np.empty(len(cpts), dtype=np.float64)
+        for i0 in range(0, len(cpts), 500):
+            sub = cpts[i0 : i0 + 500]
+            d2 = np.sum((sub[:, None, :] - track.pts[None, :, :]) ** 2, axis=2)
+            wi = np.argmin(d2, axis=1)
+            best_wi[i0 : i0 + 500] = wi
+            best_d[i0 : i0 + 500] = np.sqrt(d2[np.arange(len(sub)), wi])
+
+        # Group crowd points into 30 m (6-WP) bins and pick best well-spaced spot per bin
+        bin_buckets: dict[int, list[tuple[float, int, np.ndarray]]] = {}
+        for idx in range(len(cpts)):
+            d = float(best_d[idx])
+            wi = int(best_wi[idx])
+            road_min = float(min(track.width[wi, 0], track.width[wi, 1]))
+            if d < road_min + 0.8 or d > 22.0:
+                continue
+            p = cpts[idx].astype(np.float64)
+            dy_road = float(p[1] - track.pts[wi, 1])
+            if dy_road < -0.6 or dy_road > 6.5:
+                continue
+            b_id = wi // 6
+            pref = abs(d - 7.5) + (0.0 if dy_road >= 0.0 else 2.0)
+            bin_buckets.setdefault(b_id, []).append((pref, wi, p))
+
+        for _b_id, items in sorted(bin_buckets.items()):
+            items.sort(key=lambda x: x[0])
+            _pref, wi, p = items[0]
+            cam_p = np.array([p[0], p[1] + eye_height, p[2]], dtype=np.float64)
+            raw_specs.append((wi, 0, "crowd", cam_p, float(p[1]), float(cam_p[1] - track.pts[wi, 1])))
+
+    # --- Tier 2: Roadside / embankment / hairpin-bank candidates ---
+    for wi in range(0, n, 4):
+        # Denser sampling in hairpins and villages (every 20 m vs 40 m)
+        if not (track.is_hairpin[wi] or village_mask[wi]) and (wi % 8 != 0):
+            continue
+        p_road = track.pts[wi]
+        lat = track.lat_left[wi]
+        offsets = (1.5, 3.5) if village_mask[wi] else (2.0, 6.5)
+        for side in (1, -1):
+            coll_w = float(track.dwidth[wi, 0] if side == 1 else track.dwidth[wi, 1])
+            road_w = float(track.width[wi, 0] if side == 1 else track.width[wi, 1])
+            # Clamp AIW 30 m cliff-sentinel dwidth to realistic roadside shoulder
+            base_w = min(max(coll_w, road_w), road_w + 2.5)
+            for extra in offsets:
+                xz = p_road + side * lat * (base_w + extra)
+                gy = geom.sample_ground_y(float(xz[0]), float(xz[2]), float(p_road[1]), max_delta=10.0)
+                if gy is None:
+                    continue
+                dy_g = gy - float(p_road[1])
+                if dy_g < -0.8 or dy_g > 7.5:
+                    continue
+                cam_p = np.array([xz[0], gy + eye_height, xz[2]], dtype=np.float64)
+                raw_specs.append((wi, side, "bank", cam_p, gy, float(cam_p[1] - p_road[1])))
+
+    print(f"[rf2_cam_gen] Raw candidates before LOS filter: {len(raw_specs)}", flush=True)
+
+    # Precompute all-WP road clearance for candidate validity (never spawn on any road leg!)
+    cand_pts = np.asarray([r[3] for r in raw_specs], dtype=np.float64)
+    road_max = np.maximum(track.width[:, 0], track.width[:, 1])
+    far_max = np.maximum(track.width[:, 2], track.width[:, 3])
+    half_ws = np.minimum(far_max, road_max + 2.5)
+
+    min_road_clear = np.empty(len(cand_pts), dtype=np.float64)
+    for i0 in range(0, len(cand_pts), 500):
+        sub = cand_pts[i0 : i0 + 500]
+        d_xz = np.hypot(
+            sub[:, None, 0] - track.pts[None, :, 0],
+            sub[:, None, 2] - track.pts[None, :, 2],
+        )
+        clear = d_xz - road_max[None, :]
+        min_road_clear[i0 : i0 + 500] = np.min(clear, axis=1)
+
+    # Precompute distance to existing Group 1 cameras for freshness scoring
+    g1_dist = np.full(len(cand_pts), 999.0, dtype=np.float64)
+    if len(g1_world_pos) > 0:
+        for i0 in range(0, len(cand_pts), 500):
+            sub = cand_pts[i0 : i0 + 500]
+            d = np.linalg.norm(sub[:, None, :] - g1_world_pos[None, :, :], axis=2)
+            g1_dist[i0 : i0 + 500] = np.min(d, axis=1)
+
+    # Evaluate 3D LOS visibility windows by marching outward from wi (early stop at >=2 consecutive blocks!)
+    # Precompute non-local clearance per WP (cached array for speed!)
+    wp_nonlocal_clear = np.empty(n, dtype=np.float64)
+    for i0 in range(0, n, 200):
+        hi = min(n, i0 + 200)
+        sub_pts = track.pts[i0:hi]
+        d_mat = np.linalg.norm(sub_pts[:, None, :] - track.pts[None, :, :], axis=2)
+        for k, wi in enumerate(range(i0, hi)):
+            ds = cyclic_ds(track.s, float(track.s[wi]), track.total_len)
+            row = d_mat[k] - half_ws
+            row[ds <= 35.0] = 999.0
+            wp_nonlocal_clear[wi] = float(np.min(row))
+
+    car_pts = (track.pts + np.array([0.0, 0.90, 0.0])).astype(np.float32)
+    candidates: list[CandidateCam] = []
+    cid = 0
+    for idx, (wi, side, tier, cam_p, gy, dy_road) in enumerate(raw_specs):
+        if idx > 0 and idx % 2000 == 0:
+            print(f"[rf2_cam_gen]   LOS progress: {idx}/{len(raw_specs)} (valid={len(candidates)})", flush=True)
+        if min_road_clear[idx] < 1.0:
+            continue
+        if geom.check_point_inside_building(cam_p.astype(np.float32)):
+            continue
+
+        cp32 = cam_p.astype(np.float32)
+        # Quick center check first (rejects wall/hill-blocked spots in 1-2 rays!)
+        if not geom.is_segment_visible(cp32, car_pts[wi]):
+            if not (geom.is_segment_visible(cp32, car_pts[(wi - 1) % n]) or geom.is_segment_visible(cp32, car_pts[(wi + 1) % n])):
+                continue
+
+        # March backward from wi in 4-WP (20 m) steps, then refine final boundary at 2-WP (10 m)
+        s_rel = 0
+        for step in range(4, 52, 4):
+            if geom.is_segment_visible(cp32, car_pts[(wi - step) % n]):
+                s_rel = -step
+            else:
+                if step + 4 <= 48 and geom.is_segment_visible(cp32, car_pts[(wi - (step + 4)) % n]):
+                    continue
+                break
+        if s_rel < 0 and (-s_rel + 2) <= 50 and geom.is_segment_visible(cp32, car_pts[(wi + s_rel - 2) % n]):
+            s_rel -= 2
+        elif s_rel == 0 and geom.is_segment_visible(cp32, car_pts[(wi - 2) % n]):
+            s_rel = -2
+
+        # March forward from wi in 4-WP (20 m) steps, then refine final boundary at 2-WP (10 m)
+        e_rel = 0
+        for step in range(4, 46, 4):
+            if geom.is_segment_visible(cp32, car_pts[(wi + step) % n]):
+                e_rel = step
+            else:
+                if step + 4 <= 44 and geom.is_segment_visible(cp32, car_pts[(wi + (step + 4)) % n]):
+                    continue
+                break
+        if (e_rel + 2) <= 44 and geom.is_segment_visible(cp32, car_pts[(wi + e_rel + 2) % n]):
+            e_rel += 2
+
+        horiz_dist = float(math.hypot(cam_p[0] - track.pts[wi, 0], cam_p[2] - track.pts[wi, 2]))
+        if s_rel > -4 or e_rel < 2:
+            continue
+        span_m = float((e_rel - s_rel) * 5.0)
+        min_req_span = 45.0 if (track.is_hairpin[wi] or village_mask[wi]) else 80.0
+        if span_m < min_req_span:
+            continue
+
+        # Collect hairpin-safe AND directly visible activation relative offsets inside [s_rel, -2]
+        valid_acts: list[int] = []
+        for r in range(s_rel, min(e_rel - 4, -2) + 1, 2):
+            w_cand = (wi + r) % n
+            r_min = float(half_ws[w_cand]) + 2.5
+            if wp_nonlocal_clear[w_cand] > r_min + 4.2:
+                if geom.is_segment_visible(cp32, car_pts[w_cand]):
+                    valid_acts.append(r)
+                    # Also include r+1 if inside bounds so DP has dense 5 m handoffs without extra raycasts
+                    if r + 1 <= min(e_rel - 4, -2):
+                        w_next = (wi + r + 1) % n
+                        rn_min = float(half_ws[w_next]) + 2.5
+                        if wp_nonlocal_clear[w_next] > rn_min + 4.2:
+                            valid_acts.append(r + 1)
+        if not valid_acts:
+            continue
+
+        # Quality score (higher = better)
+        score = 0.0
+        if tier == "crowd":
+            score += 4.5
+        # Lateral comfort sweet spot: 4..14 m
+        if 4.0 <= horiz_dist <= 14.0:
+            score += 2.5
+        elif horiz_dist < 2.5:
+            score -= 2.5
+        # Slight elevation above road (+1.6..+4.0 m eye height) gives cleaner framing
+        if 1.6 <= dy_road <= 4.5:
+            score += 1.5
+        # Approach-heavy framing preference (more ahead than behind)
+        app_len = -s_rel * 5.0
+        dep_len = e_rel * 5.0
+        score += min(app_len, 180.0) * 0.025 + min(dep_len, 100.0) * 0.012
+        # Hairpin apex/sweep bonus when window spans across a hairpin curvature peak
+        local_hp = bool(np.any(track.is_hairpin[(wi + np.arange(s_rel, e_rel + 1)) % n]))
+        if local_hp:
+            # Outer-bank elevated spectators see entry + apex + exit!
+            hp_cov = float(np.sum(np.abs(track.kappa[(wi + np.arange(s_rel, e_rel + 1)) % n])))
+            score += min(hp_cov * 18.0, 5.0)
+        # Freshness vs Group 1
+        if g1_dist[idx] < 10.0:
+            score -= 2.0
+
+        candidates.append(
+            CandidateCam(
+                cid=cid,
+                wp_idx=wi,
+                side=side,
+                tier=tier,
+                pos=cam_p,
+                ground_y=gy,
+                dy_road=dy_road,
+                horiz_dist=horiz_dist,
+                vis_start_rel=s_rel,
+                vis_end_rel=e_rel,
+                vis_span_m=span_m,
+                score=score,
+                valid_act_rels=valid_acts,
+            )
+        )
+        cid += 1
+
+    return candidates
+
+
+def _solve_linear_dp(
+    track: AIWTrack,
+    candidates: list[CandidateCam],
+    start_wp: int,
+    cam_penalty: float,
+) -> list[tuple[CandidateCam, int, int, int]] | None:
+    """Solve minimum-cost sequential cover around [start_wp .. start_wp + N] with exact handoffs."""
+    n = len(track.pts)
+    # Unwrap every candidate into linear WP coordinate u in [0 .. N + 60]
+    # Note: a candidate near start_wp could cover start_wp or wrap at end
+    events_by_start: dict[int, list[tuple[CandidateCam, int, int, int]]] = {}
+
+    for c in candidates:
+        # Unwrapped wp_idx relative to start_wp
+        u_wi = (c.wp_idx - start_wp) % n
+        # Valid activation point range inside linear [0 .. N]
+        # To keep ordering clean, anchor candidate at u_wi
+        u_vis_a = u_wi + c.vis_start_rel
+        u_vis_b = u_wi + c.vis_end_rel
+        # Also if u_wi is very close to N (e.g. > N - 20) it can cover end; if u_wi < 20, cover start
+        for shift in (0, n) if u_wi < 45 else (0,):
+            cw = u_wi + shift
+            va = u_vis_a + shift
+            vb = u_vis_b + shift
+            if vb <= 0 or va >= n:
+                continue
+            # Pick candidate's valid activation offsets mapped to unwrapped coords
+            for r in c.valid_act_rels:
+                act_u = cw + r
+                if 0 <= act_u < n:
+                    # Earliest activation is act_u, coverage up to vb
+                    events_by_start.setdefault(act_u, []).append((c, cw, act_u, vb))
+            # Keep only distinct best entry per (c, shift) — actually store all valid act_u in a lookup!
+
+    # Simpler & super fast O(N * K_local) DP over segment cover boundaries:
+    # State i in [0 .. N]: covered up to waypoint i (exclusive) -> next camera MUST activate at u = i!
+    # Wait: if camera k+1 activates at u = i, camera k must have vis_end >= i AND camera k+1 must have i in its valid_act_rels!
+    # That enforces ZERO blind gap and ZERO overlap gap between consecutive cameras!
+    # Allow small flexibility: if no candidate activates at exact i, allow step back or small tolerance?
+    # Better: index for each WP u in [0 .. N-1] the candidates that have a valid activation point at u,
+    # and can cover up to end_u = min(N, vb) where end_u >= u + min_seg!
+    # Wait: if cam_k covers [u_k .. end_u], cam_{k+1} can activate at ANY u_{k+1} in [max(u_k + min_seg, cw_k + 2) .. end_u]!
+    # That's a classic interval cover DP! Let's formulate it cleanly over DP array dp[u]:
+    # dp[u] = min cost to have an active camera covering at least up to u (so next cam activates at u),
+    # OR even cleaner: state = current active camera index -> transition to next camera activating at v in [u + min_seg, end_u]!
+    # Let's build `act_at[u]`: list of (CandidateCam, cw, vb) that have valid_act_rel at u!
+    act_at: list[list[tuple[CandidateCam, int, int]]] = [[] for _ in range(n + 1)]
+    for c in candidates:
+        u_wi = (c.wp_idx - start_wp) % n
+        for shift in (0, n) if u_wi < 50 else (0,):
+            cw = u_wi + shift
+            vb = cw + c.vis_end_rel
+            for r in c.valid_act_rels:
+                u = cw + r
+                if 0 <= u < n:
+                    # Must have cw >= u + 3 and vb >= u + 12 (min 60 m before potential handoff)
+                    if cw >= u + 2 and vb >= u + 12:
+                        act_at[u].append((c, cw, vb))
+
+    # Deduplicate act_at[u] keeping top 10 candidates per activation WP u (favoring both score and reach)
+    for u in range(n):
+        if len(act_at[u]) > 10:
+            act_at[u].sort(key=lambda x: x[0].score + 0.08 * (x[2] - u), reverse=True)
+            act_at[u] = act_at[u][:10]
+
+    INF = 1e18
+    dp = [INF] * (n + 1)
+    parent: list[tuple[int, CandidateCam, int, int] | None] = [None] * (n + 1)
+    dp[0] = 0.0
+
+    for u in range(n):
+        if dp[u] >= INF * 0.5 or not act_at[u]:
+            continue
+        wi_u = (start_wp + u) % n
+        ideal_wps = 32.0 if track.is_hairpin[wi_u] else 54.0
+
+        cands_u = act_at[u][:8]
+        for c, cw, vb in cands_u:
+            min_seg = 10 if track.is_hairpin[(start_wp + cw) % n] else 18
+            lo_v = max(u + min_seg, cw + 1)
+            hi_v = min(n, vb, u + 92)  # max ~460 m per cam
+            base_cost = dp[u] + cam_penalty - c.score * 1.4
+            if lo_v <= hi_v:
+                for v in range(lo_v, hi_v + 1):
+                    if v != n and not act_at[v]:
+                        continue
+                    seg_wps = float(v - u)
+                    len_pen = ((seg_wps - ideal_wps) / ideal_wps) ** 2 * 4.0
+                    dep_pen = 1.5 if (v - cw) < 2 else 0.0
+                    tot = base_cost + len_pen + dep_pen
+                    if tot < dp[v]:
+                        dp[v] = tot
+                        parent[v] = (u, c, cw, v)
+
+            # Always allow a heavily penalized blind-crest/corner bridge to the next valid activation point
+            # (keeps camera on cam_k until car emerges into cam_{k+1}'s sphere)
+            bridge_start = max(lo_v, hi_v + 1)
+            bridge_end = min(n, hi_v + 28, u + 100)
+            for v in range(bridge_start, bridge_end + 1):
+                if v != n and not act_at[v]:
+                    continue
+                gap_wps = v - hi_v
+                gap_pen = 30.0 + gap_wps * 8.0
+                seg_wps = float(v - u)
+                len_pen = ((seg_wps - ideal_wps) / ideal_wps) ** 2 * 4.0
+                tot = base_cost + len_pen + gap_pen
+                if tot < dp[v]:
+                    dp[v] = tot
+                    parent[v] = (u, c, cw, v)
+                break
+
+    if dp[n] >= INF * 0.5:
+        return None
+
+    chain: list[tuple[CandidateCam, int, int, int]] = []
+    cur = n
+    while cur > 0:
+        p = parent[cur]
+        assert p is not None
+        u, c, cw, v = p
+        chain.append((c, cw, u, v))
+        cur = u
+    chain.reverse()
+    return chain
+
+
+def solve_lap_coverage(
+    track: AIWTrack,
+    candidates: list[CandidateCam],
+    target_count: int = 275,
+) -> list[tuple[CandidateCam, int, int, int]]:
+    """Binary search cam_penalty to select target_count cameras covering all 70.79 km."""
+    # Pick start_wp on a clean open straight (low curvature, high candidate density)
+    n = len(track.pts)
+    act_counts = np.zeros(n, dtype=np.int32)
+    for c in candidates:
+        for r in c.valid_act_rels:
+            act_counts[(c.wp_idx + r) % n] += 1
+    # Prefer near S/F (within first 500 WPs) where act_counts >= 2
+    best_start = 0
+    for wi in range(0, min(500, n)):
+        if act_counts[wi] >= 2 and not track.is_hairpin[wi]:
+            best_start = wi
+            break
+
+    lo_p, hi_p = -5.0, 45.0
+    best_chain: list[tuple[CandidateCam, int, int, int]] | None = None
+    best_diff = 10**9
+
+    for _ in range(10):
+        mid = 0.5 * (lo_p + hi_p)
+        chain = _solve_linear_dp(track, candidates, best_start, mid)
+        if chain is None:
+            lo_p = mid - 5.0
+            continue
+        cnt = len(chain)
+        diff = abs(cnt - target_count)
+        if diff < best_diff:
+            best_diff = diff
+            best_chain = chain
+        if 255 <= cnt <= 295 and diff <= 8:
+            break
+        if cnt > target_count:
+            lo_p = mid
+        else:
+            hi_p = mid
+
+    if best_chain is None:
+        raise RuntimeError("DP failed to find continuous camera cover across Targa lap.")
+
+    # Convert unwrapped (u, v) back to track WP indices and rotate so wp 0 / S/F comes first
+    out: list[tuple[CandidateCam, int, int, int]] = []
+    for c, _cw, u, v in best_chain:
+        act_wp = (best_start + u) % n
+        end_wp = (best_start + v) % n
+        out.append((c, act_wp, act_wp, end_wp))
+
+    # Rotate list so camera covering or nearest wp 0 is first
+    rot = min(range(len(out)), key=lambda idx: out[idx][1])
+    return out[rot:] + out[:rot]
+
+
+def build_placed_cameras(
+    track: AIWTrack,
+    geom: rf2_gmt.SpatialTrackGeometry,
+    chain: list[tuple[CandidateCam, int, int, int]],
+    village_mask: np.ndarray,
+    static_ratio: float = 0.13,
+    overrides: dict | None = None,
+) -> list[PlacedCam]:
+    """Assign StaticCam/TrackingCam types, fixed FOV, Flags1, and hairpin-safe ActivationRadius."""
+    n = len(track.pts)
+    m = len(chain)
+    ov_by_name: dict[str, dict] = {}
+    if overrides and isinstance(overrides.get("cameras"), dict):
+        ov_by_name = overrides["cameras"]
+
+    # Score StaticCam suitability (segment <= 265 m, village or close crest/straight flyby)
+    static_scores: list[tuple[float, int]] = []
+    for idx, (c, act_wp, seg_s, seg_e) in enumerate(chain):
+        seg_len_m = float(((seg_e - seg_s) % n) * 5.0)
+        if seg_len_m > 265.0 or c.horiz_dist > 16.0:
+            continue
+        sc = 0.0
+        if village_mask[c.wp_idx]:
+            sc += 3.0
+        if c.horiz_dist <= 9.0:
+            sc += 2.0
+        if not track.is_hairpin[c.wp_idx]:  # TrackingCams are way better for slow sweeping hairpins!
+            sc += 2.5
+        sc += max(0.0, (265.0 - seg_len_m) * 0.03)
+        static_scores.append((sc, idx))
+
+    static_scores.sort(reverse=True)
+    target_statics = max(1, int(round(m * static_ratio)))
+    static_idxs: set[int] = set()
+    for _sc, idx in static_scores:
+        # Avoid back-to-back StaticCams
+        if any(((idx - prev) % m) <= 2 or ((prev - idx) % m) <= 2 for prev in static_idxs):
+            continue
+        static_idxs.add(idx)
+        if len(static_idxs) >= target_statics:
+            break
+
+    # First pass: determine activation locations (ensuring direct LOS visibility at activation!)
+    act_positions: list[np.ndarray] = []
+    act_wps: list[int] = []
+    cam_positions: list[np.ndarray] = []
+    for idx, (c, act_wp, _seg_s, _seg_e) in enumerate(chain):
+        pos = c.pos.copy()
+        awp = act_wp
+        act_p = track.pts[awp].copy()
+        pos32 = pos.astype(np.float32)
+        tgt32 = (act_p + np.array([0.0, 0.90, 0.0])).astype(np.float32)
+        if not geom.is_segment_visible(pos32, tgt32):
+            # Pick nearest visible waypoint inside valid_act_rels
+            best_r = min(
+                c.valid_act_rels,
+                key=lambda r: (
+                    0
+                    if geom.is_segment_visible(
+                        pos32, (track.pts[(c.wp_idx + r) % n] + np.array([0.0, 0.90, 0.0])).astype(np.float32)
+                    )
+                    else 1,
+                    abs(((c.wp_idx + r) % n) - awp),
+                ),
+            )
+            awp = (c.wp_idx + best_r) % n
+            act_p = track.pts[awp].copy()
+        act_positions.append(act_p)
+        act_wps.append(awp)
+        cam_positions.append(pos)
+
+    # Compute hairpin-safe ActivationRadius for every camera
+    half_ws = np.maximum(track.width[:, 2], track.width[:, 3])
+    act_arr = np.asarray(act_positions, dtype=np.float64)
+    placed: list[PlacedCam] = []
+    tr_num = 1
+    st_num = 1
+
+    for idx, (c, _awp, seg_s, seg_e) in enumerate(chain):
+        is_static = idx in static_idxs
+        name = f"STATIC2_{st_num:03d}" if is_static else f"TRACKING2_{tr_num:03d}"
+        if is_static:
+            st_num += 1
+        else:
+            tr_num += 1
+
+        pos = cam_positions[idx].copy()
+        awp = act_wps[idx]
+        act_p = act_positions[idx].copy()
+        cam_type = "StaticCam" if is_static else "TrackingCam"
+
+        # Apply manual overrides if present
+        ov = ov_by_name.get(name, {})
+        if ov.get("delete"):
+            continue
+        if "dx" in ov or "dy" in ov or "dz" in ov:
+            pos = pos + np.array([float(ov.get("dx", 0.0)), float(ov.get("dy", 0.0)), float(ov.get("dz", 0.0))])
+        if "act_wp" in ov:
+            awp = int(ov["act_wp"]) % n
+            act_p = track.pts[awp].copy()
+        if "type" in ov and ov["type"] in ("TrackingCam", "StaticCam"):
+            cam_type = ov["type"]
+
+        # Exact hairpin clearance + peer clearance for ActivationRadius
+        r_min = float(min(max(track.width[awp, 2], track.width[awp, 3]), max(track.width[awp, 0], track.width[awp, 1]) + 2.5)) + 2.5
+        d_other = compute_nonlocal_clearance(act_p, awp, track, local_arc_guard=35.0)
+        peer_dists = np.linalg.norm(act_arr - act_p[None, :], axis=1)
+        peer_dists[idx] = 1e9
+        d_peer = float(np.min(peer_dists))
+
+        r_safe = min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0)
+        # If tight, try nudging act_p up to 2.0 m laterally away from closest non-local WP?
+        if r_safe < r_min:
+            r_safe = r_min
+
+        # Fixed FOV (AutoZoom bit 0 = OFF)
+        if cam_type == "StaticCam":
+            fov_min = 29.0
+            fov_max = float(np.clip(30.0 + (12.0 - min(c.horiz_dist, 12.0)) * 0.9, 30.0, 42.0))
+            aim = track.pts[(c.wp_idx + 3) % n] + np.array([0.0, 0.85, 0.0])
+        else:
+            fov_min = 38.0
+            # Closer cameras get wider fixed FOV (32..38), distant sweeps get tighter (21..29)
+            fov_max = float(np.clip(40.0 - c.horiz_dist * 0.95, 21.0, 38.0))
+            aim = act_p + np.array([0.0, 0.85, 0.0])
+
+        if "fov" in ov:
+            fov_max = float(ov["fov"])
+
+        # Intentional Flags1 variety WITHOUT bit 1 (AutoZoom) -> {0, 4, 8, 12}
+        # 0 = clean fixed (~62%), 8 = handheld (~22%), 4 = shake (~11%), 12 = handheld+shake (~5%)
+        if "flags1" in ov:
+            flags1 = int(ov["flags1"])
+        elif idx % 19 == 7 and c.horiz_dist <= 11.0:
+            flags1 = 12  # Handheld + Shake
+        elif idx % 9 == 3:
+            flags1 = 4   # Shake (fast fly-bys / crests / dynamic trackside)
+        elif (c.tier == "crowd" and idx % 3 == 1) or (village_mask[c.wp_idx] and idx % 4 == 2):
+            flags1 = 8   # Handheld (crowd / village)
+        else:
+            flags1 = 0   # Clean fixed tripod
+
+        tr_rate = float(np.clip(16.0 + max(0.0, 14.0 - c.horiz_dist) * 0.7, 16.0, 24.0))
+
+        placed.append(
+            PlacedCam(
+                name=name,
+                cam_type=cam_type,
+                group=2,
+                pos=pos,
+                aim=aim,
+                act_pos=act_p,
+                act_radius=float(r_safe),
+                act_wp=awp,
+                seg_start_wp=seg_s,
+                seg_end_wp=seg_e,
+                fov_min=fov_min,
+                fov_max=fov_max,
+                flags1=flags1,
+                tracking_rate=tr_rate,
+                tier=c.tier,
+                dy_ground=float(pos[1] - c.ground_y),
+                dy_road=c.dy_road,
+                horiz_dist=c.horiz_dist,
+                vis_span_m=c.vis_span_m,
+                hairpin_clearance=d_other,
+                is_hairpin=bool(track.is_hairpin[c.wp_idx]),
+                is_village=bool(village_mask[c.wp_idx]),
+            )
+        )
+
+    return placed
+
+
+def format_cam_block(cam: PlacedCam) -> str:
+    """Format a PlacedCam into an rFactor 2 .CAM text block with negated coordinates."""
+    p_cam = -cam.pos
+    p_act = -cam.act_pos
+    pitch, yaw, roll = compute_rf2_orientation(cam.pos, cam.aim)
+    lines = [
+        f"{cam.cam_type}={cam.name}",
+        "{",
+        f"  Fov=({cam.fov_min:.6f}, {cam.fov_max:.6f})",
+        "  Clear=FALSE",
+        "  Color=(0, 0, 0)",
+    ]
+    if cam.cam_type == "TrackingCam":
+        lines.extend(
+            [
+                "  ClipPlanes=(0.500000, 1450.000000)",
+                "  LODMultiplier=(6.000000)",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "  ClipPlanes=(0.500000, 1950.000000)",
+                "  LODMultiplier=(3.000000)",
+            ]
+        )
+    lines.extend(
+        [
+            "  Size=(1.000000, 1.000000)",
+            "  Center=(0.500000, 0.500000)",
+            "  MipmapLODBias=(0.000000)",
+            f"  Flags1=({cam.flags1})",
+            "  Flags2=(0)",
+            "  ValidPaths=(0)",
+            '  SoundName=""',
+            "  SoundParams=(1.000,1,15)",
+            "  MinShadowRange=(0.100)",
+            "  MaxShadowRange=(350.000)" if cam.cam_type == "StaticCam" else "  MaxShadowRange=(600.000)",
+            "  ShadowSplitRatio=(0.850)",
+            f"  mPostProcessPresetIndex=({2 if cam.cam_type == 'StaticCam' else 3})",
+            "  ShadowParams=(0.000050,1.000,13.790)" if cam.cam_type == "StaticCam" else "  ShadowParams=(0.000050,1.000,100.000)",
+            "  ShadowParams=(0.000050,1.000,31.286)" if cam.cam_type == "StaticCam" else "  ShadowParams=(0.000050,1.000,100.000)",
+            "  ShadowParams=(0.000050,1.000,78.057)" if cam.cam_type == "StaticCam" else "  ShadowParams=(0.000050,1.000,100.000)",
+            "  ShadowParams=(0.000060,1.000,350.000)" if cam.cam_type == "StaticCam" else "  ShadowParams=(0.000050,1.000,100.000)",
+            "  ShadowParams=(0.000050,1.000,0.000)",
+            "  ShadowParams=(0.000000,0.000,0.000)",
+            "  ShadowParams=(0.000000,0.000,0.000)",
+            "  ShadowParams=(0.000000,0.000,0.000)",
+            f"  Position=({p_cam[0]:.6f}, {p_cam[1]:.6f}, {p_cam[2]:.6f})",
+            f"  Orientation=({pitch:.6f}, {yaw:.6f}, {roll:.6f})",
+            f"  ActivationLocation=({p_act[0]:.6f}, {p_act[1]:.6f}, {p_act[2]:.6f})",
+            f"  ActivationRadius=({cam.act_radius:.6f})",
+            f"  ListenerVol=({1.4 if cam.cam_type == 'StaticCam' else 1.2:.6f})",
+            "  RainVol=(1.000000)",
+            f"  Groups={cam.group}",
+        ]
+    )
+    if cam.cam_type == "TrackingCam":
+        lines.extend(
+            [
+                f"  TrackingRate=({cam.tracking_rate:.6f})",
+                "  PositionOffset=(0.000000, 0.000000, 0.000000)",
+                "  MovementRate=(0.000000)",
+                "  MinimumFOV=(5.000000)",
+                "  MaximumZoomFactor=(0.100000)",
+            ]
+        )
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def write_cam_file(
+    src_cam_path: Path,
+    out_cam_path: Path,
+    group2_cams: list[PlacedCam],
+    *,
+    remap_g15_to_g1: bool = True,
+    backup_dir: Path | None = None,
+) -> None:
+    """Write updated .cam preserving Group 1 (remapping Groups=15->1) and replacing Group 2."""
+    header, blocks = parse_existing_cam_blocks(src_cam_path)
+
+    if backup_dir is not None and out_cam_path.exists():
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        shutil.copy2(out_cam_path, backup_dir / f"{out_cam_path.name}.{stamp}.bak")
+
+    kept_blocks: list[str] = []
+    remapped_count = 0
+    for _ctype, _cname, full in blocks:
+        gm = re.search(r"Groups=(\d+)", full)
+        gv = int(gm.group(1)) if gm else 1
+        # Drop any previously generated Group 2-only cameras so re-runs are idempotent
+        if gv == 2:
+            continue
+        if remap_g15_to_g1 and gv == 15:
+            full = re.sub(r"Groups=15\b", "Groups=1", full)
+            remapped_count += 1
+        kept_blocks.append(full.strip())
+
+    g2_texts = [format_cam_block(c) for c in group2_cams]
+    all_text = header.rstrip() + "\n" + "\n".join(kept_blocks + g2_texts) + "\n"
+
+    # Brace balance sanity check
+    if all_text.count("{") != all_text.count("}"):
+        raise ValueError("Brace mismatch in generated .cam output!")
+
+    out_cam_path.write_text(all_text, encoding="latin-1")
+    print(
+        f"[rf2_cam_gen] Wrote {out_cam_path} | preserved_g1={len(kept_blocks)} "
+        f"(remapped_15_to_1={remapped_count}) | group2={len(g2_texts)}"
+    )
+
+
+def audit_cam_group(
+    cam_path: Path,
+    track: AIWTrack,
+    group_bit: int,
+    geom: rf2_gmt.SpatialTrackGeometry | None = None,
+) -> dict:
+    """Simulate 3-line traversal around all AIW waypoints for a camera group and report diagnostics."""
+    _, blocks = parse_existing_cam_blocks(cam_path)
+    group_mask = 1 << (group_bit - 1)
+    cams: list[dict] = []
+
+    for ctype, cname, body in blocks:
+        gm = re.search(r"Groups=(\d+)", body)
+        gv = int(gm.group(1)) if gm else 0
+        if not (gv & group_mask):
+            continue
+        pos = -np.array([float(x) for x in re.search(r"Position=\(([^)]+)\)", body).group(1).split(",")])
+        acts = [-np.array([float(x) for x in m.split(",")]) for m in re.findall(r"ActivationLocation=\(([^)]+)\)", body)]
+        rads = [float(x) for x in re.findall(r"ActivationRadius=\(([^)]+)\)", body)]
+        f1 = int(re.search(r"Flags1=\((\d+)\)", body).group(1))
+        fov = [float(x) for x in re.search(r"Fov=\(([^)]+)\)", body).group(1).split(",")]
+        cams.append(
+            {
+                "type": ctype,
+                "name": cname,
+                "groups": gv,
+                "pos": pos,
+                "acts": list(zip(acts, rads)),
+                "flags1": f1,
+                "fov": fov,
+            }
+        )
+
+    n = len(track.pts)
+    lines = {
+        "center": track.pts,
+        "left": track.pts + track.lat_left * np.maximum(0.5, track.width[:, 0] - 0.5)[:, None],
+        "right": track.pts - track.lat_left * np.maximum(0.5, track.width[:, 1] - 0.5)[:, None],
+    }
+
+    disconnected_hits = 0
+    disconnected_names: list[str] = []
+    cam_primary_wp: list[int] = []
+    for c in cams:
+        hits = np.zeros(n, dtype=bool)
+        for act_p, rad in c["acts"]:
+            hits |= np.linalg.norm(track.pts - act_p[None, :], axis=1) <= rad
+        idx_h = np.where(hits)[0]
+        if len(idx_h) == 0:
+            cam_primary_wp.append(-1)
+            continue
+        # Count contiguous runs modulo N wraparound
+        diffs = np.diff(idx_h)
+        runs = int(np.sum(diffs > 1)) + 1
+        if runs > 1 and idx_h[0] == 0 and idx_h[-1] == n - 1:
+            runs -= 1
+        if runs > 1:
+            disconnected_hits += 1
+            disconnected_names.append(c["name"])
+        cam_primary_wp.append(int(idx_h[0]))
+
+    # Order cameras by first activation waypoint along lap
+    order = sorted([i for i, w in enumerate(cam_primary_wp) if w >= 0], key=lambda i: cam_primary_wp[i])
+
+    # Evaluate 3 trajectories for overlaps, misses, and non-monotonic switches
+    overlap_wps = 0
+    line_stats: dict[str, dict] = {}
+    for lname, traj in lines.items():
+        active_counts = np.zeros(n, dtype=np.int32)
+        hit_cam_at_wp = np.full(n, -1, dtype=np.int32)
+        for rank, cidx in enumerate(order):
+            c = cams[cidx]
+            h = np.zeros(n, dtype=bool)
+            for act_p, rad in c["acts"]:
+                h |= np.linalg.norm(traj - act_p[None, :], axis=1) <= rad
+            active_counts += h.astype(np.int32)
+            hit_cam_at_wp[h] = rank
+
+        ov = int(np.sum(active_counts > 1))
+        if lname == "center":
+            overlap_wps = ov
+
+        # Simulate sequential car traversal around loop
+        seq: list[int] = []
+        for wi in range(n):
+            rc = int(hit_cam_at_wp[wi])
+            if rc >= 0 and (not seq or seq[-1] != rc):
+                seq.append(rc)
+
+        missed = len(order) - len(set(seq))
+        # Count backwards jumps in cyclic order (if sphere 0 straddles wp 0, seq[0] == seq[-1] is valid)
+        mono_viol = 0
+        for a, b in zip(seq, seq[1:]):
+            if b != (a + 1) % len(order):
+                mono_viol += 1
+        if len(seq) >= 2 and seq[0] not in (seq[-1], (seq[-1] + 1) % len(order)):
+            mono_viol += 1
+        line_stats[lname] = {
+            "triggered": len(set(seq)),
+            "missed": missed,
+            "overlapping_wps": ov,
+            "monotonic_violations": mono_viol,
+        }
+
+    # Height & LOS stats
+    dy_roads: list[float] = []
+    dy_grounds: list[float] = []
+    occluded_acts = 0
+    for c in cams:
+        wi = int(np.argmin(np.sum((track.pts - c["pos"][None, :]) ** 2, axis=1)))
+        dy_roads.append(float(c["pos"][1] - track.pts[wi, 1]))
+        if geom is not None:
+            gy = geom.sample_ground_y(float(c["pos"][0]), float(c["pos"][2]), float(c["pos"][1] - 1.8), max_delta=8.0)
+            if gy is not None:
+                dy_grounds.append(float(c["pos"][1] - gy))
+            tgt = (c["acts"][0][0] + np.array([0.0, 0.90, 0.0])).astype(np.float32)[None, :]
+            if not bool(geom.batch_los_visible(c["pos"].astype(np.float32), tgt)[0]):
+                occluded_acts += 1
+
+    flags_dist = {str(k): sum(1 for c in cams if c["flags1"] == k) for k in sorted({c["flags1"] for c in cams})}
+    types_dist = {k: sum(1 for c in cams if c["type"] == k) for k in sorted({c["type"] for c in cams})}
+    autozoom_cnt = sum(1 for c in cams if (c["flags1"] & 1) != 0)
+    g15_cnt = sum(1 for c in cams if c["groups"] == 15)
+
+    return {
+        "group_bit": group_bit,
+        "total_cams": len(cams),
+        "types": types_dist,
+        "flags1": flags_dist,
+        "autozoom_enabled_count": autozoom_cnt,
+        "groups_15_count": g15_cnt,
+        "disconnected_sphere_hits": disconnected_hits,
+        "disconnected_names": disconnected_names[:10],
+        "overlapping_wps_center": overlap_wps,
+        "occluded_at_activation": occluded_acts,
+        "dy_road_median": round(float(np.median(dy_roads)), 2) if dy_roads else None,
+        "dy_ground_median": round(float(np.median(dy_grounds)), 2) if dy_grounds else None,
+        "lines": line_stats,
+    }
+
+
+def save_candidates_cache(path: Path, cands: list[CandidateCam]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for c in cands:
+        d = asdict(c)
+        d["pos"] = c.pos.tolist()
+        rows.append(d)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+
+
+def load_candidates_cache(path: Path) -> list[CandidateCam]:
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    out: list[CandidateCam] = []
+    for r in rows:
+        r["pos"] = np.asarray(r["pos"], dtype=np.float64)
+        out.append(CandidateCam(**r))
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate and audit rFactor 2 Group 2 spectator cameras.")
+    parser.add_argument("--track-dir", type=Path, help="Track layout dir containing .AIW, .SCN, .CAM")
+    parser.add_argument("--gmt-dir", type=Path, help="Track Assets/GMT directory")
+    parser.add_argument("--cache", type=Path, default=Path("cache/targa_geom_cache.npz"))
+    parser.add_argument("--cand-cache", type=Path, default=Path("cache/targa_candidates_cache.json"))
+    parser.add_argument("--rebuild-cands", action="store_true")
+    parser.add_argument("--out-cam", type=Path, help="Destination .cam file path")
+    parser.add_argument("--html-report", type=Path, help="Output self-contained HTML review map")
+    parser.add_argument("--overrides", type=Path, help="Optional JSON overrides file")
+    parser.add_argument("--audit-cam", type=Path, help="Audit an existing .cam file and print JSON stats")
+    parser.add_argument("--group", type=int, default=2, help="Camera group bit (1..4) for --audit-cam")
+    parser.add_argument("--target-count", type=int, default=275)
+    parser.add_argument("--eye-height", type=float, default=1.80)
+    parser.add_argument("--static-ratio", type=float, default=0.13)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    t0 = time.perf_counter()
+
+    if args.audit_cam:
+        track_dir = args.track_dir or args.audit_cam.parent
+        aiw_path = next(track_dir.glob("*.AIW"), None) or next(track_dir.glob("*.aiw"), None)
+        if aiw_path is None:
+            raise FileNotFoundError(f"No .AIW found in {track_dir}")
+        track = parse_aiw_main_branch(aiw_path)
+        geom = rf2_gmt.SpatialTrackGeometry.load_cache(args.cache) if args.cache.exists() else None
+        res = audit_cam_group(args.audit_cam, track, args.group, geom=geom)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if not args.track_dir or not args.gmt_dir:
+        parser.error("--track-dir and --gmt-dir are required unless using --audit-cam")
+
+    aiw_path = next(args.track_dir.glob("*.AIW"), None) or next(args.track_dir.glob("*.aiw"), None)
+    scn_path = next(args.track_dir.glob("*.SCN"), None) or next(args.track_dir.glob("*.scn"), None)
+    cam_src = args.out_cam if (args.out_cam and args.out_cam.exists()) else next(args.track_dir.glob("*.cam"))
+    assert aiw_path and scn_path and cam_src
+
+    track = parse_aiw_main_branch(aiw_path)
+    geom = rf2_gmt.build_or_load_targa_geometry(scn_path, args.gmt_dir, args.cache)
+    _, orig_blocks = parse_existing_cam_blocks(cam_src)
+    g1_world = extract_group1_positions_world(orig_blocks)
+    village_mask = detect_village_mask(track, geom)
+
+    if args.cand_cache and args.cand_cache.exists() and not args.rebuild_cands:
+        cands = load_candidates_cache(args.cand_cache)
+        print(f"[rf2_cam_gen] Loaded {len(cands)} cached candidates from {args.cand_cache} in {time.perf_counter()-t0:.2f}s")
+    else:
+        cands = generate_candidates(track, geom, g1_world, village_mask, eye_height=args.eye_height)
+        print(f"[rf2_cam_gen] Evaluated valid candidates: {len(cands)} in {time.perf_counter()-t0:.2f}s")
+        if args.cand_cache:
+            save_candidates_cache(args.cand_cache, cands)
+
+    chain = solve_lap_coverage(track, cands, target_count=args.target_count)
+    ov_data = json.loads(args.overrides.read_text(encoding="utf-8")) if (args.overrides and args.overrides.exists()) else None
+    placed = build_placed_cameras(
+        track,
+        geom,
+        chain,
+        village_mask,
+        static_ratio=args.static_ratio,
+        overrides=ov_data,
+    )
+    print(f"[rf2_cam_gen] Placed Group 2 cameras: {len(placed)} (StaticCam={sum(1 for c in placed if c.cam_type=='StaticCam')})")
+
+    if not args.dry_run and args.out_cam:
+        backup_dir = args.track_dir.parent / "_backups"
+        write_cam_file(cam_src, args.out_cam, placed, remap_g15_to_g1=True, backup_dir=backup_dir)
+        audit_g2 = audit_cam_group(args.out_cam, track, 2, geom=geom)
+        audit_g1 = audit_cam_group(args.out_cam, track, 1, geom=None)
+        print("[rf2_cam_gen] Group 1 Audit:", json.dumps(audit_g1))
+        print("[rf2_cam_gen] Group 2 Audit:", json.dumps(audit_g2))
+
+    if args.html_report:
+        write_html_review(
+            args.html_report,
+            track=track,
+            placed=[asdict(c) for c in placed],
+            g1_positions=g1_world,
+            crowd_pts=geom.crowd_pts,
+        )
+        print(f"[rf2_cam_gen] Wrote interactive review HTML: {args.html_report}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

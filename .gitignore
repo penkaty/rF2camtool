@@ -1,0 +1,26 @@
+# Python environment & build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local caches, generated reviews & track backups
+cache/
+_backups/
+.env
+.env.*
+
+# Binary / rFactor 2 track assets
+*.npz
+*.gmt
+*.cam
+*.aiw
+*.scn
+*.mas
+*.dds
+*.tga

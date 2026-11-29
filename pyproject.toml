@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rf2camtool"
+version = "0.1.0"
+description = "rFactor 2 automated spectator camera generator, GMT3 occlusion engine, and WebGL 3D peek viewer"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.scripts]
+rf2-gmt = "rf2camtool.gmt:main"
+rf2-cam-gen = "rf2camtool.cam_gen:main"
+rf2-cam-viewer = "rf2camtool.cam_viewer:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rf2camtool"]
