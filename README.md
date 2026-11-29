@@ -7,13 +7,14 @@ Geometry-aware spectator & flightpath camera generator, unencrypted GMT3 + `.MAS
 | Path | Tracked | Purpose |
 | :--- | :---: | :--- |
 | [`src/rf2camtool/tracks.py`](src/rf2camtool/tracks.py) | Yes | Multi-track layout discovery (loose unpacked & `.MAS` archives via `ModMgr.exe`), `.SCN` `SearchPath=` resolver (`rf2_tracks`) |
-| [`src/rf2camtool/gmt.py`](src/rf2camtool/gmt.py) | Yes | Unencrypted GMT3 binary reader (`u1 & 0x100` 32-bit indices, multi-submesh `base_vertex`, AABB validation), generic `.SCN` classifier, lowest-LOD tree & billboard decoder, versioned `geom_cache.npz` & `25 m` CSR spatial grid (`rf2-gmt`) |
-| [`src/rf2camtool/cam_gen.py`](src/rf2camtool/cam_gen.py) | Yes | Main-branch `.AIW` parser, length-scaled DP solver, Catmull-Rom `MovementPath` flightpaths, hairpin-safe `ActivationRadius` solver, multi-group `.CAM` writer & 3-line auditor (`rf2-cam-gen`) |
-| [`src/rf2camtool/cam_viewer.py`](src/rf2camtool/cam_viewer.py) | Yes | Zero-arg browser track picker, interactive 2D flightpath drawer, active-group switcher, linked spacing/count regenerator, fullscreen `WASD+Q/E` WebGL 3D studio with translucent 50% tree overlay & `/api/*` server (`rf2-cam-viewer`) |
+| [`src/rf2camtool/gmt.py`](src/rf2camtool/gmt.py) | Yes | Unencrypted GMT3 binary reader (`u1 & 0x100` 32-bit indices, multi-submesh `base_vertex`, AABB validation), generic `.SCN` classifier, lowest-LOD tree & billboard decoder, versioned `geom_cache.npz` & `25 m` CSR spatial/crowd/foliage grids (`rf2-gmt`) |
+| [`src/rf2camtool/cam_gen.py`](src/rf2camtool/cam_gen.py) | Yes | Main-branch `.AIW` parser, 4-preset solver (`tv`, `spectator`, `helicam`, `tv_helicam`) with strict continuous LOS, crowd/canopy exclusion, low `StaticCam` promotion, `Chase` (`Flags1 +2`) vs `fixed_mps` Catmull-Rom `MovementPath` flightpaths, hairpin-safe `ActivationRadius` solver, multi-group `.CAM` writer & 3-line auditor (`rf2-cam-gen`) |
+| [`src/rf2camtool/cam_viewer.py`](src/rf2camtool/cam_viewer.py) | Yes | Browser track picker (separate `Scan rF2 Tracks` & `Open Selected`), 3-step `Regenerate` wizard (`Path Move Mode`), `LCtrl+Click` multi-select bulk editor (`Chase Path +2`), 2D flightpath drawer, active-group switcher, fullscreen `WASD+Q/E` WebGL 3D studio with translucent 50% tree overlay & `/api/*` server (`rf2-cam-viewer`) |
 | [`launch_studio.bat`](launch_studio.bat) | Yes | Double-clickable Windows launcher for `uv run rf2-cam-viewer` |
-| [`tests/test_cam_gen.py`](tests/test_cam_gen.py) | Yes | Track-agnostic synthetic unit & integration tests (GMT3, trees, flightpaths, MAS, HTTP studio endpoints) |
-| [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) | Yes | Architecture, verified rF2 coordinate/GMT3/billboard findings, CLI & UI guide |
-| `cache/` | **No** | Per-track local caches (`cache/<track_slug>/geom_cache.npz`, `cands_cache.json`, studio HTML, extracted `.MAS` assets & safe `.CAM` exports) |
+| [`tests/test_cam_gen.py`](tests/test_cam_gen.py) | Yes | Track-agnostic synthetic unit & integration tests (GMT3, trees, foliage/crowd exclusion, Chase/Fixed flightpaths, MAS, HTTP studio + progress endpoints) |
+| [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) | Yes | Architecture, verified rF2 coordinate/GMT3/billboard/`Flags1` findings, CLI & UI guide |
+| [`CHANGELOG.md`](CHANGELOG.md) | Yes | Versioned release history covering multi-track studio, flightpaths, empirical tuning, and live progress UI |
+| `cache/` | **No** | Per-track local caches (`cache/<track_slug>/geom_cache.npz`, `cands_v3_*.json`, studio HTML, extracted `.MAS` assets & safe `.CAM` exports) |
 
 ## Setup
 

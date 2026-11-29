@@ -323,6 +323,9 @@ def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
                 "seg_e": int(c["seg_end_wp"]),
                 "km": round(float(track.s[act_wp]) / 1000.0, 3),
                 "fov": round(float(c["fov_max"]), 1),
+                "fov_min": round(float(c.get("fov_min", c["fov_max"])), 1),
+                "min_fov": round(float(c.get("min_fov", 5.0)), 2),
+                "max_zoom": round(float(c.get("max_zoom_factor", 0.10)), 3),
                 "flags1": int(c["flags1"]),
                 "tier": str(c["tier"]),
                 "dy_g": round(float(c["dy_ground"]), 2),
@@ -356,12 +359,19 @@ def empty_studio_payload(active_group: int = 2) -> dict:
         "group_counts": {"1": 0, "2": 0, "3": 0, "4": 0},
         "out_cam_path": "",
         "gen_params": {
+            "preset": "spectator",
             "target_count": 20,
             "spacing": 240.0,
             "eye_height": 1.80,
             "static_ratio": 0.13,
+            "auto_zoom_ratio": 0.0,
             "flightpath_ratio": 0.10,
             "flightpath_style": "dolly",
+            "helicam_ratio": 0.0,
+            "heli_altitude": 35.0,
+            "heli_offset": 24.0,
+            "heli_auto_zoom": True,
+            "path_move_mode": "chase",
         },
         "track_xyz": [],
         "track_hp": [],
@@ -471,14 +481,19 @@ def render_studio_html(payload: dict) -> str:
   .item {{ padding: 6px 8px; border-radius: 6px; margin-bottom: 3px; cursor: pointer; border: 1px solid transparent; font-size: 12px; }}
   .item:hover {{ background: #21262d; }}
   .item.sel {{ background: #1c2d42; border-color: #388bfd; }}
+  .item.multi-sel {{ background: #1d2738; border-color: #d29922; }}
+  .item.is-del {{ opacity: 0.45; text-decoration: line-through; }}
   .item .top {{ display: flex; justify-content: space-between; font-weight: 600; gap: 4px; }}
   .item .sub {{ font-size: 10px; color: #8b949e; margin-top: 2px; }}
   .badge {{ display: inline-block; padding: 1px 4px; border-radius: 4px; font-size: 9px; font-weight: 700; margin-left: 2px; }}
   .b-static {{ background: #8957e5; color: #fff; }}
   .b-fp {{ background: #1f6feb; color: #fff; }}
+  .b-heli {{ background: #136f63; color: #fff; }}
+  .b-zoom {{ background: #9e6a03; color: #fff; }}
   .b-hp {{ background: #d29922; color: #000; }}
   .b-crowd {{ background: #238636; color: #fff; }}
   .b-shared {{ background: #f0883e; color: #000; }}
+  .b-del {{ background: #da3633; color: #fff; }}
   .b-flag {{ background: #30363d; color: #c9d1d9; }}
   #canvasWrap {{ position: relative; background: #0b0e12; overflow: hidden; }}
   #map {{ display: block; width: 100%; height: 100%; cursor: grab; }}
@@ -521,14 +536,40 @@ def render_studio_html(payload: dict) -> str:
   .modal-row {{ display: flex; gap: 6px; align-items: center; }}
   .modal-row input {{ flex: 1; padding: 6px 9px; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; color: #e6edf3; font-size: 12px; }}
   .track-list {{ max-height: 220px; overflow-y: auto; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; padding: 4px; display: flex; flex-direction: column; gap: 3px; }}
-  .t-row {{ display: flex; justify-content: space-between; align-items: center; padding: 6px 9px; border-radius: 5px; cursor: pointer; gap: 8px; }}
+  .t-row {{ display: flex; justify-content: space-between; align-items: center; padding: 6px 9px; border-radius: 5px; cursor: pointer; gap: 8px; border: 1px solid transparent; }}
   .t-row:hover {{ background: #1f2937; }}
+  .t-row.sel {{ background: #1c2d42; border-color: #388bfd; }}
+  .tp-lay-btn.sel {{ background: #1f6feb; border-color: #58a6ff; color: #fff; font-weight: 600; }}
   .t-kind {{ font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }}
   .t-loose {{ background: #238636; color: #fff; }}
   .t-mas {{ background: #1f6feb; color: #fff; }}
+  .footer-actions {{ padding: 8px 10px; border-top: 1px solid #30363d; background: #12171f; flex-shrink: 0; }}
+  .wiz-steps {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 4px; }}
+  .wiz-step {{ padding: 5px 8px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #8b949e; font-size: 11px; text-align: center; font-weight: 600; }}
+  .wiz-step.active {{ background: #1c2d42; border-color: #58a6ff; color: #fff; }}
+  .wiz-step.done {{ background: #132d22; border-color: #2ea043; color: #3fb950; }}
+  .preset-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
+  .preset-card {{ background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }}
+  .preset-card:hover {{ border-color: #58a6ff; }}
+  .preset-card.sel {{ background: #162436; border-color: #388bfd; box-shadow: 0 0 0 1px #388bfd; }}
+  .preset-card b {{ font-size: 12px; color: #e6edf3; }}
+  .preset-card span {{ font-size: 11px; color: #8b949e; line-height: 1.35; }}
+  .studio-prog-wrap {{ display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 10050; background: rgba(13,17,23,0.96); border-bottom: 1px solid #30363d; padding: 5px 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.5); }}
+  .studio-prog-wrap.active {{ display: block; }}
+  .prog-track {{ position: relative; width: 100%; height: 22px; background: #0d1117; border: 1px solid #30363d; border-radius: 5px; overflow: hidden; }}
+  .prog-fill {{ position: absolute; left: 0; top: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, #1f6feb, #2ea043); transition: width 0.22s ease; opacity: 0.88; }}
+  .prog-line {{ position: relative; z-index: 1; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: #f0f6fc; line-height: 20px; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 2px rgba(0,0,0,0.9); }}
+  .modal-prog-wrap {{ display: none; }}
+  .modal-prog-wrap.active {{ display: block; }}
 </style>
 </head>
 <body>
+<div id="studioProgressWrap" class="studio-prog-wrap">
+  <div class="prog-track">
+    <div id="studioProgressBar" class="prog-fill"></div>
+    <div id="studioProgressText" class="prog-line">Working...</div>
+  </div>
+</div>
 <div class="panel">
   <div id="groupBanner" class="group-banner g2">
     <div class="gb-top">
@@ -551,36 +592,15 @@ def render_studio_html(payload: dict) -> str:
   </div>
   <div class="hdr">
     <div id="summary" class="stats">Loading...</div>
-    <button class="btn" id="btnToggleRegen">Regenerate</button>
+    <button class="btn" id="btnToggleRegen">Regenerate...</button>
   </div>
-  <div id="regenDrawer" class="regen-box" style="display:none;">
-    <div style="font-weight:600;color:#e6edf3;">Regenerate Active Group</div>
-    <div class="regen-grid">
-      <div><label>Target Cameras</label><input type="number" id="rgCount" min="4" step="1" /></div>
-      <div><label>Avg Spacing (m)</label><input type="number" id="rgSpacing" min="30" step="5" /></div>
-      <div><label>Eye Height (m)</label><input type="number" id="rgEye" step="0.1" value="1.8" /></div>
-      <div><label>Static Ratio</label><input type="number" id="rgStatic" step="0.02" min="0" max="0.8" value="0.13" /></div>
-      <div><label>Flightpath Ratio</label><input type="number" id="rgFpRatio" step="0.02" min="0" max="0.8" value="0.10" /></div>
-      <div><label>Flightpath Style</label>
-        <select id="rgFpStyle">
-          <option value="dolly">dolly (eye-level)</option>
-          <option value="crane">crane (rising)</option>
-          <option value="mixed">mixed</option>
-          <option value="off">off</option>
-        </select>
-      </div>
-    </div>
-    <div style="display:flex;gap:6px;margin-top:7px;">
-      <button class="btn btn-primary" id="btnRunRegen" style="flex:1;">Run Regenerate</button>
-      <span id="regenStatus" class="stats"></span>
-    </div>
-  </div>
-  <input id="search" type="text" placeholder="Filter by name, km, hairpin, flightpath..." />
+  <input id="search" type="text" placeholder="Filter by name, km, hairpin, flightpath, helicam..." />
   <div class="filters">
     <button class="btn active" data-f="all">All</button>
     <button class="btn" data-f="hp">Hairpins</button>
     <button class="btn" data-f="static">Static</button>
     <button class="btn" data-f="fp">Flightpath</button>
+    <button class="btn" data-f="heli">Helicam</button>
     <button class="btn" data-f="shared">Shared</button>
     <button class="btn" data-f="crowd">Crowd</button>
     <button class="btn" data-f="tight">Tight</button>
@@ -600,7 +620,7 @@ def render_studio_html(payload: dict) -> str:
     <button class="btn btn-warn" id="btnDrawPath">Draw Flightpath</button>
     <button class="btn" id="btnNewFpCam">+ New Flightpath Cam</button>
   </div>
-  <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Click cam/sphere: Select · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Cyan=TrackingCam</div>
+  <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking</div>
 </div>
 
 <div class="panel panel-right">
@@ -663,13 +683,27 @@ def render_studio_html(payload: dict) -> str:
       </div>
       <div class="field"><label>Act WP</label><input type="number" step="1" id="ovActWp" /></div>
     </div>
-    <div class="field"><label>Flags1</label>
-      <select id="ovFlags">
-        <option value="0">0 — Clean Fixed Tripod</option>
-        <option value="4">4 — Shake</option>
-        <option value="8">8 — Handheld</option>
-        <option value="12">12 — Handheld + Shake</option>
-      </select>
+    <div class="row2">
+      <div class="field"><label>Motion Flags</label>
+        <select id="ovFlags">
+          <option value="0">0 — Fixed Tripod</option>
+          <option value="4">4 — Shake</option>
+          <option value="8">8 — Handheld</option>
+          <option value="12">12 — Handheld + Shake</option>
+        </select>
+      </div>
+      <div class="field" style="display:flex;flex-direction:column;justify-content:flex-end;gap:3px;padding-bottom:2px;">
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0;color:#e6edf3;font-size:11px;">
+          <input type="checkbox" id="ovAutoZoom" style="width:auto;" /> Dynamic Auto-Zoom (+1)
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0;color:#e6edf3;font-size:11px;">
+          <input type="checkbox" id="ovChasePath" style="width:auto;" /> Chase Path (+2)
+        </label>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field"><label>Min FOV (deg)</label><input type="number" step="0.5" min="1" max="90" id="ovMinFov" value="5" /></div>
+      <div class="field"><label>Max Zoom Factor</label><input type="number" step="0.01" min="0" max="1" id="ovMaxZoom" value="0.10" /></div>
     </div>
 
     <div class="fp-box">
@@ -681,7 +715,7 @@ def render_studio_html(payload: dict) -> str:
         </div>
       </div>
       <div class="row2" style="margin-top:5px;">
-        <div class="field" style="margin:0;"><label>MovementRate</label><input type="number" step="0.005" min="0" max="1" id="ovMovRate" value="0" /></div>
+        <div class="field" style="margin:0;"><label id="ovMovRateLabel">MovementRate (× car)</label><input type="number" step="0.02" min="0" max="200" id="ovMovRate" value="0" /></div>
         <div class="field" style="margin:0;"><label>Click Height Offset (m)</label><input type="number" step="0.5" id="fpHeightOff" value="2.0" /></div>
       </div>
       <div id="anchorList"></div>
@@ -691,7 +725,58 @@ def render_studio_html(payload: dict) -> str:
       <button class="btn btn-primary" id="btnSaveOv" style="flex:1;">Queue Override</button>
       <button class="btn" id="btnDelCam" style="color:#f85149;">Toggle Delete</button>
     </div>
-    <hr style="border:none;border-top:1px solid #30363d;margin:8px 0;">
+  </div>
+  <div class="form-body" id="bulkInspectorBody" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;">
+      <b id="bulkCountLabel" style="font-size:12px;">0 cameras selected</b>
+      <div style="display:flex;gap:4px;">
+        <button class="btn" id="btnSelVisible">Select Visible</button>
+        <button class="btn" id="btnClearSel">Clear</button>
+      </div>
+    </div>
+    <div class="group-share">
+      <span style="color:#8b949e;font-weight:600;">Share Groups:</span>
+      <label><input type="checkbox" class="bulk-grp-chk" data-g="1" /> G1</label>
+      <label><input type="checkbox" class="bulk-grp-chk" data-g="2" /> G2</label>
+      <label><input type="checkbox" class="bulk-grp-chk" data-g="3" /> G3</label>
+      <label><input type="checkbox" class="bulk-grp-chk" data-g="4" /> G4</label>
+    </div>
+    <div style="display:flex;gap:6px;margin-bottom:8px;">
+      <button class="btn btn-primary" id="btnRegenSelected" style="flex:1;">Regenerate Selected (0)</button>
+      <button class="btn" id="btnBulkDel" style="color:#f85149;">Delete Selected</button>
+      <button class="btn" id="btnBulkRestore">Restore</button>
+    </div>
+    <div class="fp-box">
+      <b style="font-size:11px;display:block;margin-bottom:6px;">Batch Edit Selected Properties</b>
+      <div class="row2">
+        <div class="field"><label>Type</label>
+          <select id="bkType"><option value="">(Keep)</option><option value="TrackingCam">TrackingCam</option><option value="StaticCam">StaticCam</option></select>
+        </div>
+        <div class="field"><label>FOV (deg)</label><input type="number" step="1" id="bkFov" placeholder="(Keep)" /></div>
+      </div>
+      <div class="row3">
+        <div class="field"><label>Auto Zoom</label>
+          <select id="bkZoom"><option value="">(Keep)</option><option value="1">Enable (+1)</option><option value="0">Disable</option></select>
+        </div>
+        <div class="field"><label>Min FOV (deg)</label><input type="number" step="0.5" id="bkMinFov" placeholder="(Keep)" /></div>
+        <div class="field"><label>Max Zoom</label><input type="number" step="0.01" id="bkMaxZoom" placeholder="(Keep)" /></div>
+      </div>
+      <div class="row3">
+        <div class="field"><label>Motion Flags</label>
+          <select id="bkFlags"><option value="">(Keep)</option><option value="0">0 — Fixed</option><option value="4">4 — Shake</option><option value="8">8 — Handheld</option><option value="12">12 — Handheld+Shake</option></select>
+        </div>
+        <div class="field"><label>Chase Path</label>
+          <select id="bkChase"><option value="">(Keep)</option><option value="2">Enable (+2)</option><option value="0">Disable</option></select>
+        </div>
+        <div class="field"><label>Add Height dY (m)</label><input type="number" step="0.5" id="bkDy" value="0" /></div>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:4px;">
+        <button class="btn btn-primary" id="btnApplyBulk" style="flex:1;">Apply Batch Edits</button>
+        <button class="btn" id="btnBulkClearFp" style="color:#f85149;">Clear Flightpaths</button>
+      </div>
+    </div>
+  </div>
+  <div id="inspectorFooter" class="footer-actions" style="display:none;">
     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
       <button class="btn btn-primary" id="btnApplyCam" style="flex:1;">Apply &amp; Save .CAM</button>
       <button class="btn" id="btnDownloadOv">Export overrides.json</button>
@@ -705,21 +790,22 @@ def render_studio_html(payload: dict) -> str:
     <div class="modal-hdr">
       <div>
         <b style="font-size:14px;">Select rFactor 2 Track Folder</b>
-        <div class="stats">Choose a loose ModDev folder, .MAS Installed folder, or custom layout directory</div>
+        <div class="stats">Scan ModDev &amp; Installed .MAS folders, or choose a custom track folder to open</div>
       </div>
       <button class="btn" id="btnCloseTrackModal">Close</button>
     </div>
     <div class="modal-body">
       <div>
-        <label style="display:block;font-size:11px;color:#8b949e;margin-bottom:4px;">Track or Layout Folder Path</label>
+        <label style="display:block;font-size:11px;color:#8b949e;margin-bottom:4px;">rFactor 2 Install Root or Track Folder Path</label>
         <div class="modal-row">
-          <input id="tpPath" type="text" placeholder="Browse folder or paste path to Locations/<TrackName>..." />
+          <input id="tpPath" type="text" placeholder="Select a track below, browse a folder, or enter rFactor 2 root..." />
           <button class="btn" id="btnBrowseFolder">Browse Folder...</button>
-          <button class="btn btn-primary" id="btnScanTrack">Scan / Open</button>
+          <button class="btn" id="btnScanRf2">Scan rF2 Tracks</button>
+          <button class="btn btn-primary" id="btnOpenTrack">Open Selected</button>
         </div>
       </div>
       <div id="tpLayoutsWrap" style="display:none;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:9px;">
-        <div style="font-size:11px;font-weight:600;margin-bottom:6px;">Select Track Layout</div>
+        <div style="font-size:11px;font-weight:600;margin-bottom:6px;">Select Track Layout (click to choose, double-click or click Open Selected)</div>
         <div id="tpLayoutsList" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
       </div>
       <div id="tpRecentWrap" style="display:none;">
@@ -728,12 +814,124 @@ def render_studio_html(payload: dict) -> str:
       </div>
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:8px;">
-          <span style="font-size:11px;color:#8b949e;">Auto-Detected rFactor 2 Tracks</span>
+          <span style="font-size:11px;color:#8b949e;">Detected rF2 Tracks (ModDev + Installed) — click to select, double-click to open</span>
           <input id="tpFilter" type="text" placeholder="Filter tracks..." style="padding:3px 7px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;font-size:11px;width:190px;" />
         </div>
         <div id="tpTrackList" class="track-list"><div class="stats" style="padding:8px;">Scanning rFactor 2 installations...</div></div>
       </div>
+      <div id="tpProgWrap" class="modal-prog-wrap">
+        <div class="prog-track">
+          <div id="tpProgFill" class="prog-fill"></div>
+          <div id="tpProgLine" class="prog-line">Loading track...</div>
+        </div>
+      </div>
       <div id="tpStatus" class="stats" style="min-height:16px;color:#58a6ff;"></div>
+    </div>
+  </div>
+</div>
+
+<div id="regenModal" class="modal-bg">
+  <div class="modal">
+    <div class="modal-hdr">
+      <div>
+        <b style="font-size:14px;">Camera Generation Wizard</b>
+        <div id="wizScopeLabel" class="stats">Full Lap · Active Group</div>
+      </div>
+      <button class="btn" id="btnCloseRegenModal">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="wiz-steps">
+        <div class="wiz-step active" data-step="1">1. Style &amp; Scope</div>
+        <div class="wiz-step" data-step="2">2. Tune Parameters</div>
+        <div class="wiz-step" data-step="3">3. Review &amp; Generate</div>
+      </div>
+      <div id="wizStep1">
+        <div id="wizGroupWrap" style="margin-bottom:10px;">
+          <div style="font-size:11px;color:#8b949e;margin-bottom:4px;">Target Camera Group</div>
+          <div id="wizGroupRow" class="group-tabs">
+            <button class="btn wiz-gbtn" data-g="1">Group 1</button>
+            <button class="btn wiz-gbtn active" data-g="2">Group 2</button>
+            <button class="btn wiz-gbtn" data-g="3">Group 3</button>
+            <button class="btn wiz-gbtn" data-g="4">Group 4</button>
+          </div>
+        </div>
+        <div style="font-size:11px;color:#8b949e;margin-bottom:6px;">Choose Camera Preset</div>
+        <div class="preset-grid">
+          <div class="preset-card sel" data-preset="tv">
+            <b>TV Cameras</b>
+            <span>Elevated cranes (4.5–9 m), prolonged straight shots with dynamic Auto-Zoom, plus tracking/static mix.</span>
+          </div>
+          <div class="preset-card" data-preset="spectator">
+            <b>Spectator Eye-Level</b>
+            <span>Ground crowd &amp; embankment viewpoints framed at trackside human eye height with dolly/crane motion.</span>
+          </div>
+          <div class="preset-card" data-preset="helicam">
+            <b>Helicam</b>
+            <span>Aerial helicopter sweeps (25–45 m altitude) spanning prolonged sections via smooth MovementPath splines.</span>
+          </div>
+          <div class="preset-card" data-preset="tv_helicam">
+            <b>TV + Helicam</b>
+            <span>Elevated TV broadcast cranes on corners paired with sweeping Helicam passes on long open sections.</span>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;">
+          <button class="btn" id="btnWizCancel1">Cancel</button>
+          <div style="display:flex;gap:6px;">
+            <button class="btn" id="btnWizQuick">Quick Generate (Defaults)</button>
+            <button class="btn btn-primary" id="btnWizNext1">Next: Tune Parameters &rarr;</button>
+          </div>
+        </div>
+      </div>
+      <div id="wizStep2" style="display:none;">
+        <div class="regen-grid">
+          <div><label>Target Cameras</label><input type="number" id="wzCount" min="2" step="1" /></div>
+          <div><label>Avg Spacing (m)</label><input type="number" id="wzSpacing" min="30" step="10" /></div>
+          <div id="wzEyeWrap"><label>Crane / Eye Height (m)</label><input type="number" id="wzEye" step="0.2" value="6.5" /></div>
+          <div id="wzStaticWrap"><label>Static Ratio (0..0.8)</label><input type="number" id="wzStatic" step="0.02" min="0" max="0.8" value="0.18" /></div>
+          <div id="wzZoomWrap"><label>Auto-Zoom Ratio (0..1)</label><input type="number" id="wzZoom" step="0.05" min="0" max="1" value="0.50" /></div>
+          <div id="wzFpRatioWrap"><label>Flightpath Ratio (0..0.8)</label><input type="number" id="wzFpRatio" step="0.02" min="0" max="0.8" value="0.10" /></div>
+          <div id="wzFpStyleWrap"><label>Flightpath Style</label>
+            <select id="wzFpStyle">
+              <option value="crane">crane (rising)</option>
+              <option value="dolly">dolly (eye-level)</option>
+              <option value="mixed">mixed</option>
+              <option value="off">off</option>
+            </select>
+          </div>
+          <div id="wzHeliShareWrap"><label>Helicam Share (0..0.7)</label><input type="number" id="wzHeliRatio" step="0.05" min="0" max="0.7" value="0.30" /></div>
+          <div id="wzHeliAltWrap"><label>Helicam Altitude (m)</label><input type="number" id="wzHeliAlt" step="2" min="15" max="120" value="35" /></div>
+          <div id="wzHeliOffWrap"><label>Helicam Lateral Offset (m)</label><input type="number" id="wzHeliOff" step="2" min="8" max="80" value="24" /></div>
+          <div id="wzHeliZoomWrap" style="display:flex;align-items:flex-end;padding-bottom:4px;">
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0;color:#e6edf3;font-size:11px;">
+              <input type="checkbox" id="wzHeliZoom" style="width:auto;" checked /> Helicam Light Auto-Zoom
+            </label>
+          </div>
+          <div id="wzPathModeWrap"><label>Path Move Mode</label>
+            <select id="wzPathMode">
+              <option value="chase">chase (car-paced Flags1 +2)</option>
+              <option value="fixed_mps">fixed_mps (absolute m/s)</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;">
+          <button class="btn" id="btnWizBack2">&larr; Back</button>
+          <button class="btn btn-primary" id="btnWizNext2">Next: Review &rarr;</button>
+        </div>
+      </div>
+      <div id="wizStep3" style="display:none;">
+        <div id="wzSummary" class="kv" style="grid-template-columns:1fr 1fr;gap:8px;"></div>
+        <div id="wzProgWrap" class="modal-prog-wrap" style="margin-top:8px;">
+          <div class="prog-track">
+            <div id="wzProgFill" class="prog-fill"></div>
+            <div id="wzProgLine" class="prog-line">Evaluating LOS...</div>
+          </div>
+        </div>
+        <div id="wzStatus" class="stats" style="min-height:16px;color:#58a6ff;margin:6px 0;"></div>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-top:8px;">
+          <button class="btn" id="btnWizBack3">&larr; Back</button>
+          <button class="btn btn-primary" id="btnWizRun">Generate Cameras</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -750,10 +948,14 @@ const undoStack = [];
 let filterMode = "all";
 let searchQ = "";
 let selectedIdx = 0;
+let selectedIdxs = new Set([0]);
+let lastPivotIdx = 0;
 let selectedAnchorIdx = -1;
 let drawMode = false;
 let lastMeshEye = null;
 let meshFetchTimer = null;
+let manualWheelFov = false;
+let regenHighlight = new Set();
 
 // ======================== CATMULL-ROM FLIGHTPATH INTERPOLATION ========================
 function interpolatePathJS(anchors, samplesPerSeg = 4, maxPoints = 32) {{
@@ -821,34 +1023,20 @@ function refreshHeaderAndSummary() {{
 
   const nStatic = cams.filter(c => c.type === "StaticCam").length;
   const nFp = cams.filter(c => (c.ctrl_pts && c.ctrl_pts.length >= 2) || (c.anchors && c.anchors.length >= 2)).length;
+  const nHeli = cams.filter(c => c.tier === "helicam").length;
   const nShared = cams.filter(c => {{
     const m = c.groups_mask || (1 << (ACTIVE_GROUP - 1));
     return (m & (m - 1)) !== 0;
   }}).length;
   const minClr = cams.length ? Math.min(...cams.map(c => c.hp_clr ?? 999)) : 0;
   document.getElementById("summary").innerHTML =
-    `<b>${{cams.length}}</b> cams · Static: ${{nStatic}} · Flight: ${{nFp}} · Shared: ${{nShared}}` +
+    `<b>${{cams.length}}</b> cams · Static: ${{nStatic}} · Flight: ${{nFp}}` +
+    (nHeli ? ` · Heli: ${{nHeli}}` : "") +
+    ` · Shared: ${{nShared}}` +
     (cams.length ? ` · MinHP: <b>${{minClr.toFixed(1)}}m</b>` : "");
-
-  // Sync linked count <-> spacing inputs
-  const cnt = cams.length || DATA.gen_params?.target_count || 12;
-  document.getElementById("rgCount").value = cnt;
-  document.getElementById("rgSpacing").value = Math.round(DATA.track_len_m / Math.max(1, cnt));
 }}
 
-// Linked Count <-> Spacing controls
-document.getElementById("rgCount").addEventListener("input", e => {{
-  const cnt = Math.max(4, parseInt(e.target.value, 10) || 4);
-  document.getElementById("rgSpacing").value = Math.round(DATA.track_len_m / cnt);
-}});
-document.getElementById("rgSpacing").addEventListener("input", e => {{
-  const sp = Math.max(30, parseFloat(e.target.value) || 240);
-  document.getElementById("rgCount").value = Math.max(4, Math.round(DATA.track_len_m / sp));
-}});
-document.getElementById("btnToggleRegen").addEventListener("click", () => {{
-  const d = document.getElementById("regenDrawer");
-  d.style.display = d.style.display === "none" ? "block" : "none";
-}});
+document.getElementById("btnToggleRegen").addEventListener("click", () => openRegenWizard("full"));
 
 // ======================== 2D MAP (NORTH-UP: +X=East, +Z=North UP) ========================
 const canvas = document.getElementById("map");
@@ -986,16 +1174,18 @@ function draw() {{
     const [cx, cz] = w2s(c.pos[0], c.pos[2]);
     const [ax, az] = w2s(c.act[0], c.act[2]);
     const isSel = c.idx === selectedIdx;
+    const isMulti = selectedIdxs.has(c.idx);
+    const isDel = Boolean(overrides[c.name]?.delete);
     const hasPath = (c.ctrl_pts && c.ctrl_pts.length >= 2);
-    if (!isSel && !hasPath && cx < -80 && ax < -80) continue;
-    if (!isSel && !hasPath && cx > w+80 && ax > w+80) continue;
-    if (!isSel && !hasPath && cz < -80 && az < -80) continue;
-    if (!isSel && !hasPath && cz > h+80 && az > h+80) continue;
+    if (!isSel && !isMulti && !hasPath && cx < -80 && ax < -80) continue;
+    if (!isSel && !isMulti && !hasPath && cx > w+80 && ax > w+80) continue;
+    if (!isSel && !isMulti && !hasPath && cz < -80 && az < -80) continue;
+    if (!isSel && !isMulti && !hasPath && cz > h+80 && az > h+80) continue;
 
     // Flightpath spline + anchors
     if (hasPath) {{
-      ctx.strokeStyle = isSel ? "#ffd33d" : "#58a6ff";
-      ctx.lineWidth = isSel ? 2.5 : 1.5;
+      ctx.strokeStyle = isSel ? "#ffd33d" : (isMulti ? "#f0883e" : (c.tier === "helicam" ? "#2dd4bf" : "#58a6ff"));
+      ctx.lineWidth = (isSel || isMulti) ? 2.5 : (c.tier === "helicam" ? 2.0 : 1.5);
       ctx.beginPath();
       for (let i = 0; i < c.ctrl_pts.length; i++) {{
         const [px, pz] = w2s(c.ctrl_pts[i][0], c.ctrl_pts[i][2]);
@@ -1020,19 +1210,26 @@ function draw() {{
       }}
     }}
 
-    if (showAct && (view.scale > 0.25 || isSel)) {{
-      ctx.strokeStyle = isSel ? "#58a6ff" : "rgba(88,166,255,0.28)";
-      ctx.lineWidth = isSel ? 2 : 1;
+    if (showAct && (view.scale > 0.25 || isSel || isMulti)) {{
+      ctx.strokeStyle = isSel ? "#58a6ff" : (isMulti ? "#d29922" : "rgba(88,166,255,0.28)");
+      ctx.lineWidth = (isSel || isMulti) ? 2 : 1;
       ctx.beginPath(); ctx.arc(ax, az, Math.max(2, c.rad * view.scale), 0, Math.PI*2); ctx.stroke();
-      ctx.strokeStyle = isSel ? "rgba(255,255,255,0.8)" : "rgba(139,148,158,0.22)";
+      ctx.strokeStyle = isSel ? "rgba(255,255,255,0.8)" : (isMulti ? "rgba(210,153,34,0.6)" : "rgba(139,148,158,0.22)");
       ctx.beginPath(); ctx.moveTo(cx, cz); ctx.lineTo(ax, az); ctx.stroke();
     }}
 
-    ctx.fillStyle = isSel ? "#ffffff" : (hasPath ? "#388bfd" : (c.type === "StaticCam" ? "#a371f7" : (c.tier === "crowd" ? "#3fb950" : "#58a6ff")));
-    const rDot = isSel ? 5.5 : (view.scale > 0.4 ? 3.8 : 2.5);
+    const baseCol = isDel ? "rgba(248,81,73,0.45)" : (isSel ? "#ffffff" : (c.tier === "helicam" ? "#2dd4bf" : (hasPath ? "#388bfd" : (c.type === "StaticCam" ? "#a371f7" : (c.tier === "crowd" ? "#3fb950" : "#58a6ff")))));
+    ctx.fillStyle = baseCol;
+    const rDot = isSel ? 5.5 : (isMulti ? 4.8 : (view.scale > 0.4 ? 3.8 : 2.5));
     ctx.beginPath(); ctx.arc(cx, cz, rDot, 0, Math.PI*2); ctx.fill();
     if (isSel) {{
       ctx.strokeStyle = "#f85149"; ctx.lineWidth = 2; ctx.stroke();
+    }} else if (isMulti) {{
+      ctx.strokeStyle = "#ffd33d"; ctx.lineWidth = 2; ctx.stroke();
+    }}
+    if (isDel) {{
+      ctx.strokeStyle = "#f85149"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(cx-4, cz-4); ctx.lineTo(cx+4, cz+4); ctx.moveTo(cx+4, cz-4); ctx.lineTo(cx-4, cz+4); ctx.stroke();
     }}
   }}
 
@@ -1056,17 +1253,27 @@ async function fetchGroundY(wx, wz, refY) {{
   return wpPoint(wp)[1];
 }}
 
+function updateMovRateLabel() {{
+  const isChase = document.getElementById("ovChasePath").checked;
+  const lbl = document.getElementById("ovMovRateLabel");
+  if (lbl) lbl.textContent = isChase ? "MovementRate (× car speed)" : "MovementRate (m/s)";
+}}
+
 function syncCamFlightpath(c) {{
   if (!c.anchors || c.anchors.length < 2) {{
     c.ctrl_pts = [];
     return;
   }}
+  const hadPath = Boolean(c.ctrl_pts && c.ctrl_pts.length >= 2);
   c.ctrl_pts = interpolatePathJS(c.anchors, 4, 32);
   if (c.ctrl_pts.length >= 2) {{
     c.pos = [...c.ctrl_pts[0]];
-    if (!c.mov_rate || c.mov_rate <= 0) c.mov_rate = 0.04;
+    if (!hadPath && ((c.flags1 || 0) & 2) === 0) c.flags1 = (c.flags1 || 0) | 2;
+    if (!c.mov_rate || c.mov_rate <= 0) c.mov_rate = (c.flags1 & 2) ? 0.20 : 2.5;
     c.type = "TrackingCam";
     document.getElementById("ovType").value = "TrackingCam";
+    document.getElementById("ovChasePath").checked = Boolean((c.flags1 || 0) & 2);
+    updateMovRateLabel();
     document.getElementById("ovMovRate").value = c.mov_rate;
     document.getElementById("ovDx").value = 0;
     document.getElementById("ovDy").value = 0;
@@ -1164,7 +1371,7 @@ window.addEventListener("mouseup", async e => {{
         const d = Math.hypot(c.pos[0] - wx, c.pos[2] - wz);
         if (d < bestD) {{ bestD = d; best = c.idx; }}
       }}
-      if (best >= 0 && bestD * view.scale < 25) selectCam(best, false);
+      if (best >= 0 && bestD * view.scale < 25) handleCamClick(best, e, false);
     }}
   }}
   draggingMap = false;
@@ -1404,7 +1611,7 @@ function computeEyeAndTarget(c) {{
   }} else {{
     tgtW = [carPos[0], carPos[1] + 0.85, carPos[2]];
   }}
-  return {{ eyeW, tgtW, carWp }};
+  return {{ eyeW, tgtW, carWp, carPos }};
 }}
 
 function isNudgedOrFree() {{
@@ -1432,15 +1639,22 @@ function renderPeek() {{
     c = {{ name: "PREVIEW", type: "StaticCam", pos: [p0[0] + 8, p0[1] + 2.5, p0[2] + 8], aim: [p1[0], p1[1] + 1.0, p1[2]], act_wp: 0, seg_s: 0, seg_e: 10, rad: 12, fov: 42 }};
   }}
 
-  const fov = Math.max(10, Math.min(110, parseFloat(document.getElementById("ovFov").value) || c.fov));
-  const {{ eyeW, tgtW, carWp }} = computeEyeAndTarget(c);
+  const baseFov = Math.max(10, Math.min(110, parseFloat(document.getElementById("ovFov").value) || c.fov));
+  const {{ eyeW, tgtW, carWp, carPos }} = computeEyeAndTarget(c);
+  const autoZoomOn = document.getElementById("ovAutoZoom").checked && document.getElementById("ovType").value === "TrackingCam" && !manualWheelFov;
+  let fov = baseFov;
+  if (autoZoomOn) {{
+    const minFov = Math.max(2, Math.min(baseFov, parseFloat(document.getElementById("ovMinFov").value) || c.min_fov || 5));
+    const carDist = Math.hypot(carPos[0] - eyeW[0], carPos[1] - eyeW[1], carPos[2] - eyeW[2]);
+    fov = Math.max(minFov, Math.min(baseFov, baseFov * (45.0 / Math.max(carDist, 18.0))));
+  }}
 
   document.getElementById("fsCamLabel").textContent = `${{c.name}} (G${{ACTIVE_GROUP}})`;
-  document.getElementById("fsPosLabel").textContent = `(${{eyeW[0].toFixed(1)}}, ${{eyeW[1].toFixed(1)}}, ${{eyeW[2].toFixed(1)}}) FOV ${{fov.toFixed(0)}}°`;
+  document.getElementById("fsPosLabel").textContent = `(${{eyeW[0].toFixed(1)}}, ${{eyeW[1].toFixed(1)}}, ${{eyeW[2].toFixed(1)}}) FOV ${{fov.toFixed(0)}}°${{autoZoomOn ? ' ZOOM' : ''}}`;
 
   const eyeGL = [eyeW[0], eyeW[1], -eyeW[2]];
   const tgtGL = [tgtW[0], tgtW[1], -tgtW[2]];
-  const proj = mat4Persp(fov, glCanvas.width / glCanvas.height, 0.5, 1400.0);
+  const proj = mat4Persp(fov, glCanvas.width / glCanvas.height, 0.5, 2600.0);
   const vm = mat4LookAt(eyeGL, tgtGL);
   const mvp = mat4Mul(proj, vm);
 
@@ -1501,7 +1715,8 @@ async function loadLocalGmtMeshAt(pos, cacheKey) {{
   }}
   statusEl.textContent = "Loading 3D GMT...";
   try {{
-    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=230&trees=${{useTrees}}`;
+    const meshR = (cams[selectedIdx]?.dy_r || 0) > 14 ? 320 : 230;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}`;
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(resp.status);
     const ab = await resp.arrayBuffer();
@@ -1645,8 +1860,9 @@ window.addEventListener("mousemove", e => {{
 glCanvas.addEventListener("wheel", e => {{
   if (!previewActive()) return;
   e.preventDefault();
+  manualWheelFov = true;
   const el = document.getElementById("ovFov");
-  const next = Math.max(12, Math.min(100, (parseFloat(el.value) || 34) + (e.deltaY > 0 ? 1.5 : -1.5)));
+  const next = Math.max(8, Math.min(100, (parseFloat(el.value) || 34) + (e.deltaY > 0 ? 1.5 : -1.5)));
   el.value = next.toFixed(1);
   if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
   renderPeek();
@@ -1765,17 +1981,34 @@ function formatMaskLabel(mask) {{
   return `Groups=${{mask}} (${{parts.join("+") || "none"}})`;
 }}
 
+function updateOvCountLabel() {{
+  document.getElementById("ovCount").textContent = `${{Object.keys(overrides).length}} override(s) queued`;
+}}
+
 function queueOverride(c) {{
   if (!c) return;
   const parsedActWp = parseInt(document.getElementById("ovActWp").value, 10);
-  const parsedFlags = parseInt(document.getElementById("ovFlags").value, 10);
+  const motionFlags = parseInt(document.getElementById("ovFlags").value, 10) || 0;
+  const autoZoomBit = document.getElementById("ovAutoZoom").checked ? 1 : 0;
+  const chaseBit = document.getElementById("ovChasePath").checked ? 2 : 0;
+  const flags1Val = (motionFlags & ~3) | autoZoomBit | chaseBit;
+  const fovVal = parseFloat(document.getElementById("ovFov").value) || c.fov;
+  const minFovVal = parseFloat(document.getElementById("ovMinFov").value) || c.min_fov || 5.0;
+  const maxZoomVal = parseFloat(document.getElementById("ovMaxZoom").value);
+  c.fov = fovVal;
+  c.min_fov = minFovVal;
+  c.max_zoom = Number.isNaN(maxZoomVal) ? (c.max_zoom ?? 0.10) : maxZoomVal;
+  c.flags1 = flags1Val;
+  c.type = document.getElementById("ovType").value;
   const ov = {{
     dx: parseFloat(document.getElementById("ovDx").value) || 0,
     dy: parseFloat(document.getElementById("ovDy").value) || 0,
     dz: parseFloat(document.getElementById("ovDz").value) || 0,
-    fov: parseFloat(document.getElementById("ovFov").value) || c.fov,
-    type: document.getElementById("ovType").value,
-    flags1: Number.isNaN(parsedFlags) ? 0 : parsedFlags,
+    fov: fovVal,
+    min_fov: minFovVal,
+    max_zoom: c.max_zoom,
+    type: c.type,
+    flags1: flags1Val,
     groups_mask: c.groups_mask || (1 << (ACTIVE_GROUP - 1)),
     act_wp: Number.isNaN(parsedActWp) ? c.act_wp : parsedActWp,
     aim: c.aim,
@@ -1783,11 +2016,10 @@ function queueOverride(c) {{
     flightpath_anchors: c.anchors || [],
   }};
   overrides[c.name] = {{ ...(overrides[c.name] || {{}}), ...ov }};
-  document.getElementById("ovCount").textContent = `${{Object.keys(overrides).length}} override(s) queued`;
+  updateOvCountLabel();
 }}
 
-function renderList() {{
-  const el = document.getElementById("camList");
+function getFilteredRows() {{
   const q = searchQ.toLowerCase();
   let rows = cams.filter(c => {{
     const hasFp = (c.ctrl_pts && c.ctrl_pts.length >= 2) || (c.anchors && c.anchors.length >= 2);
@@ -1796,29 +2028,46 @@ function renderList() {{
     if (filterMode === "hp" && !c.is_hp) return false;
     if (filterMode === "static" && c.type !== "StaticCam") return false;
     if (filterMode === "fp" && !hasFp) return false;
+    if (filterMode === "heli" && c.tier !== "helicam") return false;
     if (filterMode === "shared" && !isShared) return false;
     if (filterMode === "crowd" && c.tier !== "crowd") return false;
-    if (q && !(c.name.toLowerCase().includes(q) || String(c.km).includes(q))) return false;
+    if (q && !(c.name.toLowerCase().includes(q) || String(c.km).includes(q) || (c.tier || "").toLowerCase().includes(q))) return false;
     return true;
   }});
   if (filterMode === "tight") rows = [...rows].sort((a,b) => a.hp_clr - b.hp_clr);
+  return rows;
+}}
+
+function renderList() {{
+  const el = document.getElementById("camList");
+  const rows = getFilteredRows();
 
   el.innerHTML = rows.map(c => {{
     const hasFp = (c.ctrl_pts && c.ctrl_pts.length >= 2);
+    const isHeli = c.tier === "helicam";
+    const isZoom = (c.flags1 & 1) !== 0;
+    const isChase = (c.flags1 & 2) !== 0;
+    const isDel = Boolean(overrides[c.name]?.delete);
     const mask = c.groups_mask || (1 << (ACTIVE_GROUP - 1));
     const isShared = (mask & (mask - 1)) !== 0;
     const gNames = [1,2,3,4].filter(g => mask & (1<<(g-1))).map(g => `G${{g}}`).join("+");
+    const isPrim = c.idx === selectedIdx;
+    const isMulti = selectedIdxs.has(c.idx) && !isPrim;
+    const motionF = c.flags1 & ~3;
     return `
-    <div class="item ${{c.idx === selectedIdx ? 'sel' : ''}}" onclick="selectCam(${{c.idx}}, true)">
+    <div class="item ${{isPrim ? 'sel' : (isMulti ? 'multi-sel' : '')}} ${{isDel ? 'is-del' : ''}}" onclick="handleCamClick(${{c.idx}}, event, true)">
       <div class="top">
         <span>${{c.name}} <span style="color:#8b949e;font-weight:400;">km ${{c.km.toFixed(2)}}</span></span>
         <span>
+          ${{isDel ? '<span class="badge b-del">DEL</span>' : ''}}
           ${{c.type === "StaticCam" ? '<span class="badge b-static">STATIC</span>' : ''}}
-          ${{hasFp ? '<span class="badge b-fp">FLIGHT</span>' : ''}}
+          ${{isHeli ? '<span class="badge b-heli">HELI</span>' : (hasFp ? '<span class="badge b-fp">FLIGHT</span>' : '')}}
+          ${{hasFp && isChase ? '<span class="badge b-zoom">CHASE</span>' : ''}}
+          ${{isZoom ? '<span class="badge b-zoom">ZOOM</span>' : ''}}
           ${{isShared ? `<span class="badge b-shared">${{gNames}}</span>` : ''}}
           ${{c.is_hp ? '<span class="badge b-hp">HP</span>' : ''}}
           ${{c.tier === "crowd" ? '<span class="badge b-crowd">CROWD</span>' : ''}}
-          ${{c.flags1 ? `<span class="badge b-flag">F=${{c.flags1}}</span>` : ''}}
+          ${{motionF ? `<span class="badge b-flag">F=${{motionF}}</span>` : ''}}
         </span>
       </div>
       <div class="sub">dy_g=${{c.dy_g >= 0 ? '+' : ''}}${{c.dy_g}}m · lat=${{c.h_dist}}m · FOV=${{c.fov}}° · actR=${{c.rad}}m · fol=${{c.fol_hits ?? 0}}</div>
@@ -1826,14 +2075,72 @@ function renderList() {{
   }}).join("");
 }}
 
-function selectCam(idx, doFocus) {{
+function handleCamClick(idx, ev = null, doFocus = true) {{
+  if (!cams.length || idx < 0 || idx >= cams.length) {{
+    selectedIdxs = new Set();
+    selectCam(-1, false);
+    return;
+  }}
+  const ctrl = ev && (ev.ctrlKey || ev.metaKey);
+  const shift = ev && ev.shiftKey;
+  if (ctrl) {{
+    if (selectedIdxs.has(idx)) {{
+      if (selectedIdxs.size > 1) {{
+        selectedIdxs.delete(idx);
+        if (selectedIdx === idx) idx = [...selectedIdxs][selectedIdxs.size - 1];
+        else idx = selectedIdx;
+      }}
+    }} else {{
+      selectedIdxs.add(idx);
+    }}
+    lastPivotIdx = idx;
+    selectCam(idx, false, true);
+  }} else if (shift && cams.length) {{
+    const rows = getFilteredRows().map(r => r.idx);
+    const a = rows.indexOf(lastPivotIdx);
+    const b = rows.indexOf(idx);
+    if (a >= 0 && b >= 0) {{
+      const lo = Math.min(a, b), hi = Math.max(a, b);
+      selectedIdxs = new Set(rows.slice(lo, hi + 1));
+    }} else {{
+      selectedIdxs.add(idx);
+    }}
+    selectCam(idx, false, true);
+  }} else {{
+    selectedIdxs = new Set([idx]);
+    lastPivotIdx = idx;
+    selectCam(idx, doFocus, false);
+  }}
+}}
+window.handleCamClick = handleCamClick;
+
+function renderBulkInspector() {{
+  const selCams = [...selectedIdxs].map(i => cams[i]).filter(Boolean);
+  document.getElementById("bulkCountLabel").textContent = `${{selCams.length}} cameras selected`;
+  document.getElementById("btnRegenSelected").textContent = `Regenerate Selected (${{selCams.length}})`;
+  document.querySelectorAll(".bulk-grp-chk").forEach(chk => {{
+    const g = parseInt(chk.dataset.g, 10);
+    const bit = 1 << (g - 1);
+    const cnt = selCams.filter(c => ((c.groups_mask || (1 << (ACTIVE_GROUP - 1))) & bit) !== 0).length;
+    chk.checked = cnt === selCams.length;
+    chk.indeterminate = cnt > 0 && cnt < selCams.length;
+  }});
+}}
+
+function selectCam(idx, doFocus, preserveMulti = false) {{
   lookDragging = false;
   lookDragged = false;
+  manualWheelFov = false;
   setFreeLook(false);
+  const footer = document.getElementById("inspectorFooter");
+  footer.style.display = DATA.loaded ? "block" : "none";
+
   if (!cams.length || idx < 0 || idx >= cams.length) {{
+    selectedIdxs = new Set();
     document.getElementById("inspectorBody").style.display = "none";
+    document.getElementById("bulkInspectorBody").style.display = "none";
     document.getElementById("selTitle").textContent = DATA.loaded ? "No Cameras in Group" : "Select a Track";
-    document.getElementById("selSub").textContent = DATA.loaded ? "Click Regenerate or + New Flightpath Cam" : "Use the Track Picker modal to open any track";
+    document.getElementById("selSub").textContent = DATA.loaded ? "Click Regenerate... or + New Flightpath Cam" : "Use the Track Picker modal to open any track";
     renderList(); draw();
     if (DATA.track_xyz && DATA.track_xyz.length) {{
       loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
@@ -1842,12 +2149,30 @@ function selectCam(idx, doFocus) {{
     }}
     return;
   }}
+
   selectedIdx = idx;
+  if (!preserveMulti) {{
+    selectedIdxs = new Set([idx]);
+    lastPivotIdx = idx;
+  }} else if (!selectedIdxs.has(idx)) {{
+    selectedIdxs.add(idx);
+  }}
   selectedAnchorIdx = -1;
   const c = cams[idx];
-  document.getElementById("inspectorBody").style.display = "block";
-  document.getElementById("selTitle").textContent = c.name;
-  document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
+
+  if (selectedIdxs.size > 1) {{
+    document.getElementById("inspectorBody").style.display = "none";
+    document.getElementById("bulkInspectorBody").style.display = "block";
+    document.getElementById("selTitle").textContent = `${{selectedIdxs.size}} Cameras Selected`;
+    document.getElementById("selSub").textContent = `Previewing ${{c.name}} · LCtrl+Click to toggle selection`;
+    renderBulkInspector();
+  }} else {{
+    document.getElementById("bulkInspectorBody").style.display = "none";
+    document.getElementById("inspectorBody").style.display = "block";
+    document.getElementById("selTitle").textContent = c.name;
+    document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
+  }}
+
   document.getElementById("selMetrics").innerHTML = `
     <div><span>Eye/Ground</span><b>${{c.dy_g >= 0 ? '+' : ''}}${{c.dy_g}}m</b></div>
     <div><span>Eye/Road</span><b>${{c.dy_r >= 0 ? '+' : ''}}${{c.dy_r}}m</b></div>
@@ -1857,12 +2182,18 @@ function selectCam(idx, doFocus) {{
     <div><span>Foliage Hints</span><b>${{c.fol_hits ?? 0}}</b></div>
   `;
   const ov = overrides[c.name] || {{}};
+  const f1 = ov.flags1 ?? c.flags1 ?? 0;
   document.getElementById("ovDx").value = ov.dx ?? 0;
   document.getElementById("ovDy").value = ov.dy ?? 0;
   document.getElementById("ovDz").value = ov.dz ?? 0;
   document.getElementById("ovFov").value = ov.fov ?? c.fov;
+  document.getElementById("ovMinFov").value = ov.min_fov ?? c.min_fov ?? 5.0;
+  document.getElementById("ovMaxZoom").value = ov.max_zoom ?? c.max_zoom ?? 0.10;
   document.getElementById("ovType").value = ov.type ?? c.type;
-  document.getElementById("ovFlags").value = ov.flags1 ?? c.flags1;
+  document.getElementById("ovFlags").value = String(f1 & ~3);
+  document.getElementById("ovAutoZoom").checked = Boolean(f1 & 1);
+  document.getElementById("ovChasePath").checked = Boolean(f1 & 2);
+  updateMovRateLabel();
   document.getElementById("ovActWp").value = ov.act_wp ?? c.act_wp;
   document.getElementById("ovMovRate").value = ov.movement_rate ?? c.mov_rate ?? 0;
 
@@ -1879,7 +2210,7 @@ function selectCam(idx, doFocus) {{
   loadLocalGmtMeshAt(c.pos, c.name);
 }}
 
-// Group sharing checkboxes
+// Group sharing checkboxes (single cam)
 document.querySelectorAll(".grp-chk").forEach(chk => chk.addEventListener("change", () => {{
   const c = cams[selectedIdx];
   if (!c) return;
@@ -1897,6 +2228,115 @@ document.querySelectorAll(".grp-chk").forEach(chk => chk.addEventListener("chang
   refreshHeaderAndSummary();
   renderList();
 }}));
+
+// Bulk inspector actions
+document.querySelectorAll(".bulk-grp-chk").forEach(chk => chk.addEventListener("change", () => {{
+  const g = parseInt(chk.dataset.g, 10);
+  const bit = 1 << (g - 1);
+  const turnOn = chk.checked;
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (!c) continue;
+    let mask = c.groups_mask || (1 << (ACTIVE_GROUP - 1));
+    mask = turnOn ? (mask | bit) : (mask & ~bit);
+    if (mask === 0) mask = 1 << (ACTIVE_GROUP - 1);
+    c.groups_mask = mask;
+    overrides[c.name] = {{ ...(overrides[c.name] || {{}}), groups_mask: mask }};
+  }}
+  updateOvCountLabel();
+  renderBulkInspector();
+  refreshHeaderAndSummary();
+  renderList();
+}}));
+
+document.getElementById("btnSelVisible").addEventListener("click", () => {{
+  const rows = getFilteredRows();
+  if (!rows.length) return;
+  selectedIdxs = new Set(rows.map(r => r.idx));
+  selectCam(rows[0].idx, false, true);
+}});
+document.getElementById("btnClearSel").addEventListener("click", () => {{
+  if (cams.length) selectCam(selectedIdx >= 0 && selectedIdx < cams.length ? selectedIdx : 0, false, false);
+}});
+document.getElementById("btnBulkDel").addEventListener("click", () => {{
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (c) overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: true }};
+  }}
+  updateOvCountLabel();
+  renderList();
+  draw();
+}});
+document.getElementById("btnBulkRestore").addEventListener("click", () => {{
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (c && overrides[c.name]) overrides[c.name].delete = false;
+  }}
+  updateOvCountLabel();
+  renderList();
+  draw();
+}});
+document.getElementById("btnBulkClearFp").addEventListener("click", () => {{
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (!c) continue;
+    c.anchors = [];
+    c.ctrl_pts = [];
+    c.mov_rate = 0;
+    overrides[c.name] = {{ ...(overrides[c.name] || {{}}), flightpath_anchors: [], movement_rate: 0 }};
+  }}
+  updateOvCountLabel();
+  refreshHeaderAndSummary();
+  renderList();
+  draw();
+  renderPeek();
+}});
+document.getElementById("btnApplyBulk").addEventListener("click", () => {{
+  const bkType = document.getElementById("bkType").value;
+  const bkFovRaw = document.getElementById("bkFov").value.trim();
+  const bkZoom = document.getElementById("bkZoom").value;
+  const bkMinFovRaw = document.getElementById("bkMinFov").value.trim();
+  const bkMaxZoomRaw = document.getElementById("bkMaxZoom").value.trim();
+  const bkFlagsRaw = document.getElementById("bkFlags").value;
+  const bkChase = document.getElementById("bkChase").value;
+  const bkDy = parseFloat(document.getElementById("bkDy").value) || 0;
+
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (!c) continue;
+    const ov = {{ ...(overrides[c.name] || {{}}) }};
+    if (bkType) {{ c.type = bkType; ov.type = bkType; }}
+    if (bkFovRaw !== "") {{ c.fov = parseFloat(bkFovRaw) || c.fov; ov.fov = c.fov; }}
+    if (bkMinFovRaw !== "") {{ c.min_fov = parseFloat(bkMinFovRaw) || 5.0; ov.min_fov = c.min_fov; }}
+    if (bkMaxZoomRaw !== "") {{
+      const mz = parseFloat(bkMaxZoomRaw);
+      if (!Number.isNaN(mz)) {{ c.max_zoom = mz; ov.max_zoom = mz; }}
+    }}
+    let f1 = ov.flags1 ?? c.flags1 ?? 0;
+    if (bkFlagsRaw !== "") f1 = ((parseInt(bkFlagsRaw, 10) || 0) & ~3) | (f1 & 3);
+    if (bkZoom === "1") f1 |= 1;
+    else if (bkZoom === "0") f1 &= ~1;
+    if (bkChase === "2") f1 |= 2;
+    else if (bkChase === "0") f1 &= ~2;
+    c.flags1 = f1;
+    ov.flags1 = f1;
+    if (Math.abs(bkDy) > 1e-4) {{
+      c.pos = [c.pos[0], Number((c.pos[1] + bkDy).toFixed(3)), c.pos[2]];
+      c.dy_g = Number((c.dy_g + bkDy).toFixed(2));
+      c.dy_r = Number((c.dy_r + bkDy).toFixed(2));
+      ov.dy = (ov.dy || 0) + bkDy;
+    }}
+    overrides[c.name] = ov;
+  }}
+  document.getElementById("bkDy").value = 0;
+  updateOvCountLabel();
+  renderBulkInspector();
+  refreshHeaderAndSummary();
+  renderList();
+  draw();
+  renderPeek();
+}});
+document.getElementById("btnRegenSelected").addEventListener("click", () => openRegenWizard("selected"));
 
 // Switch group
 document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", async () => {{
@@ -1916,44 +2356,282 @@ document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", asyn
   selectCam(0, true);
 }}));
 
-// Regenerate group
-document.getElementById("btnRunRegen").addEventListener("click", async () => {{
-  if (location.protocol === "file:") {{
-    document.getElementById("regenStatus").textContent = "Requires --serve";
-    return;
+// ======================== 3-STEP REGENERATE WIZARD ========================
+let wizStep = 1;
+let wizScope = "full";
+let wizGroup = ACTIVE_GROUP;
+let wizPreset = "tv";
+let wizScopeLenM = 2000.0;
+let wizSelNames = [];
+
+function presetDefaultsJS(preset, lenM) {{
+  const L = Math.max(200, lenM || 2000);
+  if (preset === "helicam") {{
+    const sp = L < 1600 ? Math.max(220, L / 3) : Math.min(750, Math.max(260, L / Math.max(3, Math.round(L / 650))));
+    return {{ label: "Helicam", count: Math.max(2, Math.round(L / sp)), spacing: Math.round(sp), eye: 35.0, staticR: 0, zoomR: 1.0, fpR: 1.0, fpStyle: "crane", heliR: 1.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
   }}
-  const statusEl = document.getElementById("regenStatus");
-  statusEl.textContent = "Regenerating...";
-  const body = {{
-    group: ACTIVE_GROUP,
-    target_count: parseInt(document.getElementById("rgCount").value, 10),
-    spacing: parseFloat(document.getElementById("rgSpacing").value),
-    eye_height: parseFloat(document.getElementById("rgEye").value) || 1.8,
-    static_ratio: parseFloat(document.getElementById("rgStatic").value) || 0.13,
-    flightpath_ratio: parseFloat(document.getElementById("rgFpRatio").value) || 0.10,
-    flightpath_style: document.getElementById("rgFpStyle").value,
-  }};
-  const r = await fetch("/api/regenerate", {{
-    method: "POST",
-    headers: {{ "Content-Type": "application/json" }},
-    body: JSON.stringify(body),
+  if (preset === "tv") {{
+    const sp = L < 1600 ? Math.max(90, L / 8) : Math.min(340, Math.max(160, L / Math.max(6, Math.round(L / 280))));
+    return {{ label: "TV Cameras", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.18, zoomR: 0.50, fpR: 0.10, fpStyle: "crane", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
+  }}
+  if (preset === "tv_helicam") {{
+    const sp = L < 1600 ? Math.max(90, L / 8) : Math.min(340, Math.max(160, L / Math.max(6, Math.round(L / 280))));
+    return {{ label: "TV + Helicam", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.16, zoomR: 0.50, fpR: 0.08, fpStyle: "crane", heliR: 0.30, heliAlt: 35, heliOff: 24, heliZoom: true }};
+  }}
+  const sp = L < 1600 ? Math.max(85, L / 8) : Math.min(260, Math.max(120, L / Math.max(6, Math.round(L / 240))));
+  return {{ label: "Spectator Eye-Level", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 1.8, staticR: 0.13, zoomR: 0.0, fpR: 0.10, fpStyle: "dolly", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
+}}
+
+function estimateSelectedSpanM() {{
+  if (!cams.length || !DATA.track_len_m) return 400;
+  const sel = [...selectedIdxs].map(i => cams[i]).filter(Boolean);
+  if (!sel.length) return DATA.track_len_m;
+  let tot = 0;
+  for (const c of sel) tot += Math.max(40, c.vis_m || (DATA.track_len_m / Math.max(1, cams.length)));
+  return Math.min(DATA.track_len_m, Math.max(80, tot));
+}}
+
+function syncWizVisibility() {{
+  const isHeliOnly = wizPreset === "helicam";
+  const hasHeli = wizPreset === "helicam" || wizPreset === "tv_helicam";
+  document.getElementById("wzEyeWrap").style.display = isHeliOnly ? "none" : "block";
+  document.getElementById("wzStaticWrap").style.display = isHeliOnly ? "none" : "block";
+  document.getElementById("wzZoomWrap").style.display = isHeliOnly ? "none" : "block";
+  document.getElementById("wzFpRatioWrap").style.display = isHeliOnly ? "none" : "block";
+  document.getElementById("wzFpStyleWrap").style.display = isHeliOnly ? "none" : "block";
+  document.getElementById("wzHeliShareWrap").style.display = wizPreset === "tv_helicam" ? "block" : "none";
+  document.getElementById("wzHeliAltWrap").style.display = hasHeli ? "block" : "none";
+  document.getElementById("wzHeliOffWrap").style.display = hasHeli ? "block" : "none";
+  document.getElementById("wzHeliZoomWrap").style.display = hasHeli ? "flex" : "none";
+}}
+
+function applyWizPresetDefaults(preset) {{
+  wizPreset = preset;
+  document.querySelectorAll(".preset-card").forEach(card => card.classList.toggle("sel", card.dataset.preset === preset));
+  const d = presetDefaultsJS(preset, wizScopeLenM);
+  const cnt = wizScope === "selected" ? Math.max(preset === "helicam" ? 1 : 1, Math.round(wizScopeLenM / Math.max(40, d.spacing))) : d.count;
+  document.getElementById("wzCount").value = cnt;
+  document.getElementById("wzSpacing").value = Math.round(wizScopeLenM / Math.max(1, cnt));
+  document.getElementById("wzEye").value = d.eye;
+  document.getElementById("wzStatic").value = d.staticR;
+  document.getElementById("wzZoom").value = d.zoomR;
+  document.getElementById("wzFpRatio").value = d.fpR;
+  document.getElementById("wzFpStyle").value = d.fpStyle;
+  document.getElementById("wzHeliRatio").value = d.heliR;
+  document.getElementById("wzHeliAlt").value = d.heliAlt;
+  document.getElementById("wzHeliOff").value = d.heliOff;
+  document.getElementById("wzHeliZoom").checked = d.heliZoom;
+  document.getElementById("wzPathMode").value = DATA.gen_params?.path_move_mode || "chase";
+  syncWizVisibility();
+}}
+
+function setWizStep(step) {{
+  wizStep = step;
+  document.getElementById("wizStep1").style.display = step === 1 ? "block" : "none";
+  document.getElementById("wizStep2").style.display = step === 2 ? "block" : "none";
+  document.getElementById("wizStep3").style.display = step === 3 ? "block" : "none";
+  document.querySelectorAll(".wiz-step").forEach(el => {{
+    const s = parseInt(el.dataset.step, 10);
+    el.classList.toggle("active", s === step);
+    el.classList.toggle("done", s < step);
   }});
-  const st = await r.json();
-  if (!r.ok) {{
-    statusEl.textContent = st.error || "Failed";
+  if (step === 3) renderWizSummary();
+}}
+
+function renderWizSummary() {{
+  const d = presetDefaultsJS(wizPreset, wizScopeLenM);
+  const cnt = parseInt(document.getElementById("wzCount").value, 10) || d.count;
+  const sp = parseFloat(document.getElementById("wzSpacing").value) || d.spacing;
+  const eye = parseFloat(document.getElementById("wzEye").value) || d.eye;
+  const hAlt = parseFloat(document.getElementById("wzHeliAlt").value) || 35;
+  const zoomR = parseFloat(document.getElementById("wzZoom").value) || 0;
+  const stR = parseFloat(document.getElementById("wzStatic").value) || 0;
+  const hR = parseFloat(document.getElementById("wzHeliRatio").value) || 0;
+  document.getElementById("wzSummary").innerHTML = `
+    <div><span>Scope</span><b>${{wizScope === "selected" ? `Selected Sectors (${{wizSelNames.length}} cams, ~${{(wizScopeLenM/1000).toFixed(2)}} km)` : `Full Lap · Group ${{wizGroup}}`}}</b></div>
+    <div><span>Preset</span><b>${{d.label}}</b></div>
+    <div><span>Target Cameras / Spacing</span><b>${{cnt}} cams · ~${{Math.round(sp)}} m</b></div>
+    <div><span>Elevation</span><b>${{wizPreset === "helicam" ? `${{hAlt}} m aerial` : `${{eye}} m`}}${{wizPreset === "tv_helicam" ? ` + ${{hAlt}} m heli` : ""}}</b></div>
+    <div><span>Static / Auto-Zoom</span><b>${{wizPreset === "helicam" ? `Helicam Zoom: ${{document.getElementById("wzHeliZoom").checked ? "Light" : "Off"}}` : `${{Math.round(stR*100)}}% Static · ${{Math.round(zoomR*100)}}% Zoom`}}</b></div>
+    <div><span>Motion / Helicam Mix</span><b>${{wizPreset === "helicam" ? "100% Helicam Passes" : (wizPreset === "tv_helicam" ? `~${{Math.round(hR*100)}}% Helicam` : `${{document.getElementById("wzFpStyle").value}} (${{Math.round((parseFloat(document.getElementById("wzFpRatio").value)||0)*100)}}%)`)}} · ${{document.getElementById("wzPathMode").value}}</b></div>
+  `;
+}}
+
+function openRegenWizard(scope = "full") {{
+  if (!DATA.loaded) return;
+  wizScope = scope;
+  wizGroup = ACTIVE_GROUP;
+  wizSelNames = scope === "selected" ? [...selectedIdxs].map(i => cams[i]?.name).filter(Boolean) : [];
+  wizScopeLenM = scope === "selected" ? estimateSelectedSpanM() : (DATA.track_len_m || 2000);
+  document.getElementById("wizGroupWrap").style.display = scope === "full" ? "block" : "none";
+  document.querySelectorAll(".wiz-gbtn").forEach(b => b.classList.toggle("active", parseInt(b.dataset.g, 10) === wizGroup));
+  document.getElementById("wizScopeLabel").textContent = scope === "selected"
+    ? `Selected Sector(s): ${{wizSelNames.length}} camera(s) (~${{(wizScopeLenM/1000).toFixed(2)}} km) · Group ${{wizGroup}}`
+    : `Full Lap · Group ${{wizGroup}} (${{(DATA.track_len_m/1000).toFixed(2)}} km)`;
+  document.getElementById("wzStatus").textContent = "";
+  const initPreset = DATA.gen_params?.preset || "tv";
+  applyWizPresetDefaults(initPreset);
+  setWizStep(1);
+  document.getElementById("regenModal").classList.add("open");
+}}
+
+let progPollTimer = null;
+let progEstPct = 0;
+
+function updateProgressUI(pct, text, modalPrefix) {{
+  const pStr = `${{Math.max(2, Math.min(100, pct)).toFixed(1)}}%`;
+  const stWrap = document.getElementById("studioProgressWrap");
+  const stBar = document.getElementById("studioProgressBar");
+  const stTxt = document.getElementById("studioProgressText");
+  if (stWrap && stBar && stTxt) {{
+    stWrap.classList.add("active");
+    stBar.style.width = pStr;
+    if (text) stTxt.textContent = text;
+  }}
+  if (modalPrefix) {{
+    const mWrap = document.getElementById(`${{modalPrefix}}ProgWrap`);
+    const mFill = document.getElementById(`${{modalPrefix}}ProgFill`);
+    const mLine = document.getElementById(`${{modalPrefix}}ProgLine`);
+    if (mWrap && mFill && mLine) {{
+      mWrap.classList.add("active");
+      mFill.style.width = pStr;
+      if (text) mLine.textContent = text;
+    }}
+  }}
+}}
+
+function startProgressPoll(initialText, modalPrefix) {{
+  stopProgressPoll(false, null);
+  progEstPct = 6;
+  updateProgressUI(progEstPct, initialText, modalPrefix);
+  progPollTimer = setInterval(async () => {{
+    progEstPct = Math.min(95, progEstPct + (95 - progEstPct) * 0.04);
+    try {{
+      const r = await fetch("/api/progress");
+      if (r.ok) {{
+        const p = await r.json();
+        const srvPct = Math.round((Number(p.pct) || 0) * 1000) / 10;
+        const pct = Math.max(progEstPct, Math.min(99, srvPct));
+        progEstPct = pct;
+        const line = (p.detail && String(p.detail).trim()) || (p.stage && String(p.stage).trim()) || initialText;
+        updateProgressUI(pct, line, modalPrefix);
+        return;
+      }}
+    }} catch (_e) {{}}
+    updateProgressUI(progEstPct, null, modalPrefix);
+  }}, 250);
+}}
+
+function stopProgressPoll(completed = true, modalPrefix = null) {{
+  if (progPollTimer) {{
+    clearInterval(progPollTimer);
+    progPollTimer = null;
+  }}
+  const stWrap = document.getElementById("studioProgressWrap");
+  if (completed && stWrap && stWrap.classList.contains("active")) {{
+    updateProgressUI(100, "Done.", modalPrefix);
+    setTimeout(() => {{
+      if (!progPollTimer) {{
+        stWrap.classList.remove("active");
+        if (modalPrefix) document.getElementById(`${{modalPrefix}}ProgWrap`)?.classList.remove("active");
+      }}
+    }}, 450);
+  }} else {{
+    stWrap?.classList.remove("active");
+    if (modalPrefix) document.getElementById(`${{modalPrefix}}ProgWrap`)?.classList.remove("active");
+  }}
+}}
+
+async function runWizardGenerate() {{
+  if (location.protocol === "file:") {{
+    document.getElementById("wzStatus").textContent = "Requires running studio server (rf2-cam-viewer).";
     return;
   }}
-  cams = st.cams || [];
-  GROUP_COUNTS = st.group_counts || GROUP_COUNTS;
-  statusEl.textContent = `Done (${{cams.length}} cams)`;
-  refreshHeaderAndSummary();
-  selectCam(0, true);
+  const statusEl = document.getElementById("wzStatus");
+  statusEl.style.color = "#58a6ff";
+  statusEl.textContent = "Generating cameras & auditing line-of-sight...";
+  startProgressPoll("Preparing camera generation...", "wz");
+  const body = {{
+    group: wizGroup,
+    preset: wizPreset,
+    scope: wizScope,
+    selected_names: wizSelNames,
+    cameras: wizScope === "selected" ? cams : undefined,
+    target_count: parseInt(document.getElementById("wzCount").value, 10),
+    spacing: parseFloat(document.getElementById("wzSpacing").value),
+    eye_height: parseFloat(document.getElementById("wzEye").value),
+    static_ratio: parseFloat(document.getElementById("wzStatic").value),
+    auto_zoom_ratio: parseFloat(document.getElementById("wzZoom").value),
+    flightpath_ratio: parseFloat(document.getElementById("wzFpRatio").value),
+    flightpath_style: document.getElementById("wzFpStyle").value,
+    helicam_ratio: parseFloat(document.getElementById("wzHeliRatio").value),
+    heli_altitude: parseFloat(document.getElementById("wzHeliAlt").value),
+    heli_offset: parseFloat(document.getElementById("wzHeliOff").value),
+    heli_auto_zoom: document.getElementById("wzHeliZoom").checked,
+    path_move_mode: document.getElementById("wzPathMode").value,
+  }};
+  try {{
+    const r = await fetch("/api/regenerate", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify(body),
+    }});
+    const st = await r.json();
+    if (!r.ok) {{
+      stopProgressPoll(false, "wz");
+      statusEl.style.color = "#f85149";
+      statusEl.textContent = st.error || "Regeneration failed";
+      return;
+    }}
+    stopProgressPoll(true, "wz");
+    ACTIVE_GROUP = st.active_group || wizGroup;
+    GROUP_COUNTS = st.group_counts || GROUP_COUNTS;
+    DATA.gen_params = st.gen_params || DATA.gen_params;
+    cams = st.cams || [];
+    regenHighlight = new Set(st.regenerated_names || []);
+    document.getElementById("regenModal").classList.remove("open");
+    refreshHeaderAndSummary();
+    if (wizScope === "selected" && regenHighlight.size > 0) {{
+      const newIdxs = cams.filter(c => regenHighlight.has(c.name)).map(c => c.idx);
+      selectedIdxs = new Set(newIdxs);
+      selectCam(newIdxs[0], true, newIdxs.length > 1);
+    }} else {{
+      selectCam(0, true, false);
+    }}
+    document.getElementById("ovCount").textContent = `Generated ${{cams.length}} cams (${{wizPreset}}) — click Apply & Save .CAM to write disk`;
+  }} catch (err) {{
+    stopProgressPoll(false, "wz");
+    statusEl.style.color = "#f85149";
+    statusEl.textContent = `Error: ${{err}}`;
+  }}
+}}
+
+document.querySelectorAll(".wiz-gbtn").forEach(b => b.addEventListener("click", () => {{
+  wizGroup = parseInt(b.dataset.g, 10);
+  document.querySelectorAll(".wiz-gbtn").forEach(x => x.classList.toggle("active", x === b));
+  if (wizScope === "full") document.getElementById("wizScopeLabel").textContent = `Full Lap · Group ${{wizGroup}} (${{(DATA.track_len_m/1000).toFixed(2)}} km)`;
+}}));
+document.querySelectorAll(".preset-card").forEach(card => card.addEventListener("click", () => applyWizPresetDefaults(card.dataset.preset)));
+document.getElementById("wzCount").addEventListener("input", e => {{
+  const cnt = Math.max(1, parseInt(e.target.value, 10) || 1);
+  document.getElementById("wzSpacing").value = Math.round(wizScopeLenM / cnt);
 }});
+document.getElementById("wzSpacing").addEventListener("input", e => {{
+  const sp = Math.max(30, parseFloat(e.target.value) || 200);
+  document.getElementById("wzCount").value = Math.max(1, Math.round(wizScopeLenM / sp));
+}});
+document.getElementById("btnWizNext1").addEventListener("click", () => setWizStep(2));
+document.getElementById("btnWizBack2").addEventListener("click", () => setWizStep(1));
+document.getElementById("btnWizNext2").addEventListener("click", () => setWizStep(3));
+document.getElementById("btnWizBack3").addEventListener("click", () => setWizStep(2));
+document.getElementById("btnWizQuick").addEventListener("click", () => {{ applyWizPresetDefaults(wizPreset); setWizStep(3); runWizardGenerate(); }});
+document.getElementById("btnWizRun").addEventListener("click", runWizardGenerate);
+document.getElementById("btnCloseRegenModal").addEventListener("click", () => document.getElementById("regenModal").classList.remove("open"));
+document.getElementById("btnWizCancel1").addEventListener("click", () => document.getElementById("regenModal").classList.remove("open"));
 
 // Apply & Save .CAM
 document.getElementById("btnApplyCam").addEventListener("click", async () => {{
-  const c = cams[selectedIdx];
-  if (c) queueOverride(c);
+  if (selectedIdxs.size <= 1 && cams[selectedIdx]) queueOverride(cams[selectedIdx]);
   if (location.protocol === "file:") {{
     document.getElementById("ovCount").textContent = "Offline mode: use Export overrides.json";
     return;
@@ -1973,7 +2651,7 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
   const cLine = aud.lines?.center || {{}};
   document.getElementById("ovCount").innerHTML =
     `<span style="color:#3fb950;">Saved (${{res.mode}}): ${{res.saved_path}}</span><br>` +
-    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · Center missed=${{cLine.missed ?? 0}}`;
+    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}}`;
 }});
 
 function setDrawMode(on) {{
@@ -2019,6 +2697,9 @@ document.getElementById("btnNewFpCam").addEventListener("click", () => {{
     seg_e: (wp + 20) % N_WP,
     km: Number(((wp * (DATA.wp_step_m || 5)) / 1000).toFixed(3)),
     fov: 34.0,
+    fov_min: 34.0,
+    min_fov: 5.0,
+    max_zoom: 0.10,
     flags1: 0,
     tier: "flightpath",
     dy_g: 2.0,
@@ -2097,12 +2778,27 @@ document.getElementById("btnWide3d").addEventListener("click", () => {{
 }});
 document.getElementById("btnFullscreen").addEventListener("click", toggleFullscreen);
 document.getElementById("btnExitFs").addEventListener("click", () => document.exitFullscreen());
-["carScrub","ovDx","ovDy","ovDz","ovFov","ovType","ovActWp","ovMovRate"].forEach(id =>
+["carScrub","ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovType","ovFlags","ovActWp","ovMovRate"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => {{
-    if (cams[selectedIdx] && id === "ovMovRate") cams[selectedIdx].mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
+    const c = cams[selectedIdx];
+    if (c && id === "ovMovRate") c.mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
+    if (c && id === "ovFov") {{ manualWheelFov = false; c.fov = parseFloat(document.getElementById("ovFov").value) || c.fov; }}
+    if (c && id === "ovMinFov") c.min_fov = parseFloat(document.getElementById("ovMinFov").value) || 5.0;
     renderPeek();
   }})
 );
+document.getElementById("ovAutoZoom").addEventListener("change", () => {{
+  manualWheelFov = false;
+  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  renderPeek();
+  renderList();
+}});
+document.getElementById("ovChasePath").addEventListener("change", () => {{
+  updateMovRateLabel();
+  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  renderPeek();
+  renderList();
+}});
 document.getElementById("btnPlay").addEventListener("click", () => {{
   const btn = document.getElementById("btnPlay");
   if (playTimer) {{
@@ -2119,18 +2815,21 @@ document.getElementById("btnPlay").addEventListener("click", () => {{
 }});
 
 document.getElementById("btnSaveOv").addEventListener("click", () => {{
-  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  if (cams[selectedIdx]) {{ queueOverride(cams[selectedIdx]); renderList(); }}
 }});
 document.getElementById("btnDelCam").addEventListener("click", () => {{
   const c = cams[selectedIdx];
   if (!c) return;
   overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: !(overrides[c.name]?.delete) }};
-  document.getElementById("ovCount").textContent = `${{Object.keys(overrides).length}} override(s) queued`;
+  updateOvCountLabel();
+  renderList();
+  draw();
 }});
 document.getElementById("btnDownloadOv").addEventListener("click", () => {{
   const added = cams.filter(c => c.is_added).map(c => ({{
     name: c.name, type: c.type, groups_mask: c.groups_mask, pos: c.pos, aim: c.aim,
-    act_wp: c.act_wp, fov: c.fov, flags1: c.flags1, movement_rate: c.mov_rate, flightpath_anchors: c.anchors
+    act_wp: c.act_wp, fov: c.fov, fov_min: c.fov_min, min_fov: c.min_fov, max_zoom: c.max_zoom,
+    flags1: c.flags1, movement_rate: c.mov_rate, flightpath_anchors: c.anchors
   }}));
   const blob = new Blob([JSON.stringify({{ cameras: overrides, added_cameras: added }}, null, 2)], {{ type: "application/json" }});
   const a = document.createElement("a");
@@ -2139,19 +2838,28 @@ document.getElementById("btnDownloadOv").addEventListener("click", () => {{
   a.click();
 }});
 
-// ======================== TRACK PICKER & DYNAMIC STUDIO HYDRATION ========================
+// ======================== TRACK PICKER (SEPARATE SCAN & OPEN) ========================
 let detectedTracks = [];
+let selectedTrackPath = "";
+let selectedLayoutName = null;
+
+function highlightTrackSelection(path) {{
+  selectedTrackPath = path || "";
+  document.querySelectorAll("#tpTrackList .t-row").forEach(r => {{
+    r.classList.toggle("sel", r.dataset.path === selectedTrackPath);
+  }});
+}}
 
 function renderTrackListModal(tracks, filterText = "") {{
   const el = document.getElementById("tpTrackList");
   const q = filterText.trim().toLowerCase();
   const rows = tracks.filter(t => !q || t.name.toLowerCase().includes(q) || t.kind.toLowerCase().includes(q));
   if (!rows.length) {{
-    el.innerHTML = `<div class="stats" style="padding:8px;">No auto-detected tracks matched. Use <b>Browse Folder...</b> or paste a track path above.</div>`;
+    el.innerHTML = `<div class="stats" style="padding:8px;">No tracks matched. Click <b>Scan rF2 Tracks</b>, <b>Browse Folder...</b>, or enter an rFactor 2 root above.</div>`;
     return;
   }}
   el.innerHTML = rows.map(t => `
-    <div class="t-row" data-path="${{t.path.replace(/"/g, '&quot;')}}">
+    <div class="t-row ${{t.path === selectedTrackPath ? 'sel' : ''}}" data-path="${{t.path.replace(/"/g, '&quot;')}}">
       <div>
         <div style="font-weight:600;">${{t.name}}</div>
         <div class="stats">${{t.path}}</div>
@@ -2159,24 +2867,37 @@ function renderTrackListModal(tracks, filterText = "") {{
       <span class="t-kind ${{t.kind === 'loose' ? 't-loose' : 't-mas'}}">${{t.kind === 'loose' ? 'ModDev' : 'MAS'}}</span>
     </div>
   `).join("");
-  el.querySelectorAll(".t-row").forEach(row => row.addEventListener("click", () => {{
-    document.getElementById("tpPath").value = row.dataset.path;
-    scanAndOpenTrack(row.dataset.path);
-  }}));
+  el.querySelectorAll(".t-row").forEach(row => {{
+    row.addEventListener("click", () => {{
+      document.getElementById("tpPath").value = row.dataset.path;
+      highlightTrackSelection(row.dataset.path);
+      scanTrackLayouts(row.dataset.path);
+    }});
+    row.addEventListener("dblclick", () => {{
+      document.getElementById("tpPath").value = row.dataset.path;
+      highlightTrackSelection(row.dataset.path);
+      openSelectedTrack(row.dataset.path);
+    }});
+  }});
 }}
 
-async function openTrackPickerModal() {{
-  document.getElementById("trackModal").classList.add("open");
-  document.getElementById("tpLayoutsWrap").style.display = "none";
-  document.getElementById("tpStatus").textContent = "";
-  if (location.protocol === "file:") {{
-    document.getElementById("tpStatus").textContent = "Offline HTML mode: run rf2-cam-viewer to switch tracks dynamically.";
-    return;
-  }}
+async function scanRf2Tracks(optionalRoot = null) {{
+  if (location.protocol === "file:") return;
+  const statusEl = document.getElementById("tpStatus");
+  statusEl.style.color = "#58a6ff";
+  statusEl.textContent = "Scanning rFactor 2 ModDev & Installed tracks...";
   try {{
-    const r = await fetch("/api/tracks");
-    if (!r.ok) return;
-    const d = await r.json();
+    const resp = await fetch("/api/scan-tracks", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ rf2_root: optionalRoot || "" }}),
+    }});
+    const d = await resp.json();
+    if (!resp.ok) {{
+      statusEl.style.color = "#f85149";
+      statusEl.textContent = d.error || "Track scan failed.";
+      return;
+    }}
     detectedTracks = d.discovered || [];
     const rec = d.recent || [];
     const recWrap = document.getElementById("tpRecentWrap");
@@ -2184,27 +2905,50 @@ async function openTrackPickerModal() {{
     if (rec.length) {{
       recWrap.style.display = "block";
       recList.innerHTML = rec.map(p => `<button class="btn tp-rec-btn" data-path="${{p.replace(/"/g, '&quot;')}}">${{p.split(/[\\\\/]/).pop() || p}}</button>`).join("");
-      recList.querySelectorAll(".tp-rec-btn").forEach(btn => btn.addEventListener("click", () => {{
-        document.getElementById("tpPath").value = btn.dataset.path;
-        scanAndOpenTrack(btn.dataset.path);
-      }}));
+      recList.querySelectorAll(".tp-rec-btn").forEach(btn => {{
+        btn.addEventListener("click", () => {{
+          document.getElementById("tpPath").value = btn.dataset.path;
+          highlightTrackSelection(btn.dataset.path);
+          scanTrackLayouts(btn.dataset.path);
+        }});
+        btn.addEventListener("dblclick", () => {{
+          document.getElementById("tpPath").value = btn.dataset.path;
+          highlightTrackSelection(btn.dataset.path);
+          openSelectedTrack(btn.dataset.path);
+        }});
+      }});
     }} else {{
       recWrap.style.display = "none";
     }}
     renderTrackListModal(detectedTracks, document.getElementById("tpFilter").value || "");
-  }} catch (_err) {{}}
+    const c = d.counts || {{ moddev: 0, mas: 0 }};
+    const rootDesc = (d.rf2_roots && d.rf2_roots.length) ? d.rf2_roots.join(", ") : "none auto-detected";
+    statusEl.textContent = `Scanned ${{detectedTracks.length}} tracks (ModDev: ${{c.moddev}}, Installed .MAS: ${{c.mas}}) from ${{rootDesc}}`;
+  }} catch (err) {{
+    statusEl.style.color = "#f85149";
+    statusEl.textContent = `Scan error: ${{err}}`;
+  }}
 }}
 
-async function scanAndOpenTrack(trackPath) {{
-  const statusEl = document.getElementById("tpStatus");
-  const path = (trackPath || "").trim();
-  if (!path) {{
-    statusEl.textContent = "Please choose or paste a track folder path.";
+async function openTrackPickerModal() {{
+  document.getElementById("trackModal").classList.add("open");
+  document.getElementById("tpLayoutsWrap").style.display = "none";
+  selectedLayoutName = null;
+  if (location.protocol === "file:") {{
+    document.getElementById("tpStatus").textContent = "Offline HTML mode: run rf2-cam-viewer to switch tracks dynamically.";
     return;
   }}
+  await scanRf2Tracks();
+}}
+
+async function scanTrackLayouts(trackPath) {{
+  const statusEl = document.getElementById("tpStatus");
+  const path = (trackPath || "").trim();
+  selectedLayoutName = null;
   document.getElementById("tpLayoutsWrap").style.display = "none";
+  if (!path) return null;
   statusEl.style.color = "#58a6ff";
-  statusEl.textContent = "Scanning track folder & layouts...";
+  statusEl.textContent = "Inspecting track layouts...";
   try {{
     const resp = await fetch("/api/scan-layouts", {{
       method: "POST",
@@ -2214,32 +2958,73 @@ async function scanAndOpenTrack(trackPath) {{
     const data = await resp.json();
     if (!resp.ok) {{
       statusEl.style.color = "#f85149";
-      statusEl.textContent = data.error || `Scan failed (${{resp.status}})`;
-      return;
+      statusEl.textContent = data.error || `Layout inspect failed (${{resp.status}})`;
+      return null;
     }}
     const layouts = data.layouts || [];
-    if (layouts.length === 1) {{
-      await loadTrackIntoStudio(path, layouts[0].layout_name);
-      return;
+    if (layouts.length === 0) {{
+      statusEl.style.color = "#f85149";
+      statusEl.textContent = "No .SCN + .AIW layouts found in selected folder.";
+      return null;
     }}
-    const wrap = document.getElementById("tpLayoutsWrap");
-    const list = document.getElementById("tpLayoutsList");
-    wrap.style.display = "block";
-    list.innerHTML = layouts.map(l => `
-      <button class="btn btn-primary tp-lay-btn" data-lay="${{l.layout_name}}">${{l.display_name}} (${{l.layout_name}})</button>
-    `).join("");
-    list.querySelectorAll(".tp-lay-btn").forEach(b => b.addEventListener("click", () => loadTrackIntoStudio(path, b.dataset.lay)));
-    statusEl.textContent = `Found ${{layouts.length}} layouts — click one to open.`;
+    selectedLayoutName = layouts[0].layout_name;
+    if (layouts.length > 1) {{
+      const wrap = document.getElementById("tpLayoutsWrap");
+      const list = document.getElementById("tpLayoutsList");
+      wrap.style.display = "block";
+      list.innerHTML = layouts.map((l, i) => `
+        <button class="btn tp-lay-btn ${{i === 0 ? 'sel' : ''}}" data-lay="${{l.layout_name}}">${{l.display_name}} (${{l.layout_name}})</button>
+      `).join("");
+      list.querySelectorAll(".tp-lay-btn").forEach(b => {{
+        b.addEventListener("click", () => {{
+          selectedLayoutName = b.dataset.lay;
+          list.querySelectorAll(".tp-lay-btn").forEach(x => x.classList.toggle("sel", x === b));
+        }});
+        b.addEventListener("dblclick", () => {{
+          selectedLayoutName = b.dataset.lay;
+          loadTrackIntoStudio(path, b.dataset.lay);
+        }});
+      }});
+      statusEl.textContent = `Selected track has ${{layouts.length}} layouts — pick layout and click Open Selected.`;
+    }} else {{
+      statusEl.textContent = `Ready to open: ${{layouts[0].display_name}} (${{layouts[0].layout_name}}) — click Open Selected.`;
+    }}
+    return layouts;
   }} catch (err) {{
     statusEl.style.color = "#f85149";
-    statusEl.textContent = `Scan error: ${{err}}`;
+    statusEl.textContent = `Layout scan error: ${{err}}`;
+    return null;
   }}
+}}
+
+async function openSelectedTrack(overridePath = null) {{
+  const path = (overridePath || document.getElementById("tpPath").value || selectedTrackPath || "").trim();
+  const statusEl = document.getElementById("tpStatus");
+  if (!path) {{
+    statusEl.style.color = "#f85149";
+    statusEl.textContent = "Select a track from the list or browse a track folder first.";
+    return;
+  }}
+  let layName = selectedLayoutName;
+  if (!layName || path !== selectedTrackPath) {{
+    highlightTrackSelection(path);
+    const layouts = await scanTrackLayouts(path);
+    if (!layouts || !layouts.length) return;
+    if (layouts.length > 1 && document.getElementById("tpLayoutsWrap").style.display === "block" && !overridePath) {{
+      // Let user confirm layout if multiple were just discovered from a freshly typed path
+      layName = selectedLayoutName || layouts[0].layout_name;
+    }} else {{
+      layName = layouts[0].layout_name;
+    }}
+  }}
+  await loadTrackIntoStudio(path, layName);
 }}
 
 async function loadTrackIntoStudio(trackPath, layoutName = null) {{
   const statusEl = document.getElementById("tpStatus");
   statusEl.style.color = "#58a6ff";
   statusEl.textContent = "Loading track AIW + 3D GMT cache (may take a few seconds on first open)...";
+  startProgressPoll("Loading track layout & GMT geometry...", "tp");
   try {{
     const resp = await fetch("/api/load-track", {{
       method: "POST",
@@ -2248,14 +3033,17 @@ async function loadTrackIntoStudio(trackPath, layoutName = null) {{
     }});
     const payload = await resp.json();
     if (!resp.ok) {{
+      stopProgressPoll(false, "tp");
       statusEl.style.color = "#f85149";
       statusEl.textContent = payload.error || `Failed (${{resp.status}})`;
       return;
     }}
+    stopProgressPoll(true, "tp");
     hydrateTrackPayload(payload);
     document.getElementById("trackModal").classList.remove("open");
     statusEl.textContent = "";
   }} catch (err) {{
+    stopProgressPoll(false, "tp");
     statusEl.style.color = "#f85149";
     statusEl.textContent = `Load error: ${{err}}`;
   }}
@@ -2274,7 +3062,9 @@ function hydrateTrackPayload(payload) {{
   lastMeshEye = null;
   gmtOpaqueVerts = 0;
   gmtTreeVerts = 0;
+  regenHighlight = new Set();
   selectedIdx = 0;
+  selectedIdxs = cams.length ? new Set([0]) : new Set();
   selectedAnchorIdx = -1;
   setFreeLook(false);
   BOUNDS = computeBounds();
@@ -2283,19 +3073,17 @@ function hydrateTrackPayload(payload) {{
   fitLap();
   selectCam(0, false);
   if (cams.length === 0) {{
-    document.getElementById("regenDrawer").style.display = "block";
-    document.getElementById("regenStatus").textContent = `No cameras in G${{ACTIVE_GROUP}} yet — click Run Regenerate`;
-  }} else {{
-    document.getElementById("regenStatus").textContent = "";
+    openRegenWizard("full");
   }}
 }}
 
 document.getElementById("btnChangeTrack").addEventListener("click", openTrackPickerModal);
 document.getElementById("btnCloseTrackModal").addEventListener("click", () => document.getElementById("trackModal").classList.remove("open"));
 document.getElementById("tpFilter").addEventListener("input", e => renderTrackListModal(detectedTracks, e.target.value));
-document.getElementById("btnScanTrack").addEventListener("click", () => scanAndOpenTrack(document.getElementById("tpPath").value));
+document.getElementById("btnScanRf2").addEventListener("click", () => scanRf2Tracks(document.getElementById("tpPath").value));
+document.getElementById("btnOpenTrack").addEventListener("click", () => openSelectedTrack());
 document.getElementById("tpPath").addEventListener("keydown", e => {{
-  if (e.key === "Enter") scanAndOpenTrack(document.getElementById("tpPath").value);
+  if (e.key === "Enter") openSelectedTrack();
 }});
 document.getElementById("btnBrowseFolder").addEventListener("click", async () => {{
   if (location.protocol === "file:") return;
@@ -2311,7 +3099,11 @@ document.getElementById("btnBrowseFolder").addEventListener("click", async () =>
     const d = await r.json();
     if (d.path) {{
       document.getElementById("tpPath").value = d.path;
-      await scanAndOpenTrack(d.path);
+      highlightTrackSelection(d.path);
+      const layouts = await scanTrackLayouts(d.path);
+      if (!layouts) {{
+        await scanRf2Tracks(d.path);
+      }}
     }} else {{
       statusEl.textContent = d.error || "Folder selection cancelled.";
     }}
@@ -2408,21 +3200,42 @@ class ViewerSession:
         self.cand_cache_path = cand_cache_path or (layout.cache_dir / "cands_cache.json" if layout else None)
         self.village_mask = None
         self.g1_positions = g1_positions if g1_positions is not None else np.empty((0, 3), dtype=np.float64)
+        if rf2_root is None:
+            saved_root = rf2_tracks.load_studio_prefs(cache_root).get("rf2_root")
+            if saved_root:
+                p_saved = Path(str(saved_root))
+                if rf2_tracks.is_rf2_install_root(p_saved):
+                    rf2_root = p_saved
         self.rf2_root = rf2_root
         self.modmgr_exe = modmgr_exe
         self.cache_root = cache_root
         self.gen_params = gen_params or {
+            "preset": "spectator",
             "target_count": 20,
             "spacing": 240.0,
             "eye_height": 1.80,
             "static_ratio": 0.13,
+            "auto_zoom_ratio": 0.0,
             "flightpath_ratio": 0.10,
             "flightpath_style": "dolly",
+            "helicam_ratio": 0.0,
+            "heli_altitude": 35.0,
+            "heli_offset": 24.0,
+            "heli_auto_zoom": True,
         }
         self.group_cams: dict[int, list[dict]] = {}
         if initial_cams is not None:
             self.group_cams[self.active_group] = initial_cams
         self.group_counts = self._compute_group_counts()
+        self.progress: dict[str, Any] = {"active": False, "pct": 0.0, "stage": "", "detail": ""}
+
+    def _set_progress(self, active: bool, pct: float, stage: str = "", detail: str = "") -> None:
+        self.progress = {
+            "active": bool(active),
+            "pct": max(0.0, min(1.0, float(pct))),
+            "stage": str(stage),
+            "detail": str(detail),
+        }
 
     def _effective_modmgr(self) -> Path | None:
         if self.modmgr_exe is not None and self.modmgr_exe.exists():
@@ -2488,14 +3301,27 @@ class ViewerSession:
                 "cams": cams,
             }
 
-    def list_tracks_info(self) -> dict:
-        roots = rf2_tracks.find_rf2_install_roots(self.rf2_root)
+    def list_tracks_info(self, rf2_root_override: Path | None = None) -> dict:
+        roots: list[Path] | None = None
+        if rf2_root_override is not None:
+            cand_root = rf2_root_override
+            if rf2_tracks.is_rf2_install_root(cand_root):
+                self.rf2_root = cand_root.resolve()
+                rf2_tracks.save_rf2_root(self.rf2_root, cache_root=self.cache_root)
+                roots = [self.rf2_root]
+            elif not cand_root.exists():
+                raise FileNotFoundError(f"Path does not exist: {cand_root}")
+        if roots is None:
+            roots = rf2_tracks.find_rf2_install_roots(self.rf2_root)
         discovered = rf2_tracks.scan_rf2_tracks(roots)
         prefs = rf2_tracks.load_studio_prefs(self.cache_root)
+        moddev_cnt = sum(1 for t in discovered if t.get("kind") == "loose")
+        mas_cnt = sum(1 for t in discovered if t.get("kind") == "mas")
         return {
             "rf2_roots": [str(r) for r in roots],
             "discovered": discovered,
             "recent": prefs.get("recent_tracks", []),
+            "counts": {"moddev": moddev_cnt, "mas": mas_cnt},
         }
 
     def scan_layouts(self, track_path: Path) -> list[dict]:
@@ -2508,56 +3334,72 @@ class ViewerSession:
     def load_track(self, track_path: Path, *, layout_filter: str | None = None, group: int = 2) -> dict:
         from rf2camtool import cam_gen
 
-        mm = self._effective_modmgr()
-        layout = rf2_tracks.select_single_layout(
-            track_path,
-            layout_filter=layout_filter,
-            cache_root=self.cache_root,
-            modmgr_exe=mm,
-        )
-        gmt_dirs = rf2_tracks.ensure_mas_gmts_extracted(layout, modmgr_exe=mm)
-        geom_cache = layout.cache_dir / "geom_cache.npz"
-        cand_cache = layout.cache_dir / "cands_cache.json"
+        try:
+            self._set_progress(True, 0.10, "Discovering track layout...", f"Scanning {track_path.name}...")
+            mm = self._effective_modmgr()
+            layout = rf2_tracks.select_single_layout(
+                track_path,
+                layout_filter=layout_filter,
+                cache_root=self.cache_root,
+                modmgr_exe=mm,
+            )
+            self._set_progress(True, 0.25, "Extracting .MAS assets...", f"Preparing GMT/SCN files for {layout.display_name}...")
+            gmt_dirs = rf2_tracks.ensure_mas_gmts_extracted(layout, modmgr_exe=mm)
+            geom_cache = layout.cache_dir / "geom_cache.npz"
+            cand_cache = layout.cache_dir / "cands_cache.json"
 
-        track = cam_gen.parse_aiw_main_branch(layout.aiw_path)
-        geom = rf2_gmt.build_or_load_track_geometry(layout.scn_path, gmt_dirs, geom_cache)
-        _, orig_blocks = (
-            cam_gen.parse_existing_cam_blocks(layout.cam_path)
-            if (layout.cam_path and layout.cam_path.exists())
-            else ("", [])
-        )
-        g1_world = cam_gen.extract_group_positions_world(orig_blocks, group_bit=1)
+            self._set_progress(True, 0.45, "Parsing AIW waypoints...", f"Reading {layout.aiw_path.name}...")
+            track = cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            self._set_progress(True, 0.65, "Building/loading 3D GMT & foliage cache...", f"Indexing {len(track.pts)} AIW waypoints...")
+            geom = rf2_gmt.build_or_load_track_geometry(layout.scn_path, gmt_dirs, geom_cache)
+            _, orig_blocks = (
+                cam_gen.parse_existing_cam_blocks(layout.cam_path)
+                if (layout.cam_path and layout.cam_path.exists())
+                else ("", [])
+            )
+            g1_world = cam_gen.extract_group_positions_world(orig_blocks, group_bit=1)
 
-        src_cam = layout.default_out_cam if layout.default_out_cam.exists() else layout.cam_path
-        if src_cam and src_cam.exists():
-            placed = cam_gen.parse_cam_group_to_placed(src_cam, track, group, geom=geom)
-        else:
-            placed = []
-        recs = serialize_placed_cams([asdict(c) for c in placed], track)
-        tgt_count = cam_gen.compute_target_count(track.total_len)
+            self._set_progress(True, 0.88, "Loading camera groups...", f"Loading Group {group} from .CAM...")
+            src_cam = layout.default_out_cam if layout.default_out_cam.exists() else layout.cam_path
+            if src_cam and src_cam.exists():
+                placed = cam_gen.parse_cam_group_to_placed(src_cam, track, group, geom=geom)
+            else:
+                placed = []
+            recs = serialize_placed_cams([asdict(c) for c in placed], track)
+            tgt_count = cam_gen.compute_target_count(track.total_len)
 
-        with self.lock:
-            self.layout = layout
-            self.track = track
-            self.geom = geom
-            self.village_mask = None
-            self.g1_positions = g1_world
-            self.active_group = int(group)
-            self.out_cam_path = layout.default_out_cam
-            self.cand_cache_path = cand_cache
-            self.group_cams = {int(group): recs}
-            self.gen_params = {
-                "target_count": tgt_count,
-                "spacing": round(float(track.total_len) / max(1, len(recs) or tgt_count), 1),
-                "eye_height": 1.80,
-                "static_ratio": 0.13,
-                "flightpath_ratio": 0.10,
-                "flightpath_style": "dolly",
-            }
-            self.group_counts = self._compute_group_counts()
+            with self.lock:
+                self.layout = layout
+                self.track = track
+                self.geom = geom
+                self.village_mask = None
+                self.g1_positions = g1_world
+                self.active_group = int(group)
+                self.out_cam_path = layout.default_out_cam
+                self.cand_cache_path = cand_cache
+                self.group_cams = {int(group): recs}
+                self.gen_params = {
+                    "preset": "spectator",
+                    "target_count": tgt_count,
+                    "spacing": round(float(track.total_len) / max(1, len(recs) or tgt_count), 1),
+                    "eye_height": 1.80,
+                    "static_ratio": 0.13,
+                    "auto_zoom_ratio": 0.0,
+                    "flightpath_ratio": 0.10,
+                    "flightpath_style": "dolly",
+                    "helicam_ratio": 0.0,
+                    "heli_altitude": 35.0,
+                    "heli_offset": 24.0,
+                    "heli_auto_zoom": True,
+                    "path_move_mode": "chase",
+                }
+                self.group_counts = self._compute_group_counts()
 
-        rf2_tracks.save_recent_track(track_path, cache_root=self.cache_root, rf2_root=self.rf2_root)
-        return self.build_studio_payload()
+            rf2_tracks.save_recent_track(track_path, cache_root=self.cache_root, rf2_root=self.rf2_root)
+            self._set_progress(True, 1.0, "Ready", f"Loaded {layout.display_name}")
+            return self.build_studio_payload()
+        finally:
+            self._set_progress(False, 0.0, "", "")
 
     def get_state_dict(self) -> dict:
         with self.lock:
@@ -2589,6 +3431,78 @@ class ViewerSession:
                 "cams": cams,
             }
 
+    def _record_to_placed(self, r: dict, group: int, ov: dict | None = None) -> Any:
+        from rf2camtool import cam_gen
+
+        assert self.track is not None
+        ov = ov or {}
+        n = len(self.track.pts)
+        name = str(r["name"])
+        anchors = [
+            list(map(float, pt))
+            for pt in (ov.get("flightpath_anchors") if "flightpath_anchors" in ov else (r.get("anchors") or []))
+        ]
+        ctrl_pts = cam_gen.interpolate_flightpath(anchors) if len(anchors) >= 2 else []
+        mov_rate = float(ov.get("movement_rate") if "movement_rate" in ov else r.get("mov_rate", 0.0))
+
+        if ctrl_pts:
+            pos = np.asarray(ctrl_pts[0], dtype=np.float64)
+            if mov_rate <= 0:
+                mov_rate = 0.04
+        else:
+            base_pos = np.asarray(r["pos"], dtype=np.float64)
+            dx = float(ov.get("dx", 0.0))
+            dy = float(ov.get("dy", 0.0))
+            dz = float(ov.get("dz", 0.0))
+            pos = base_pos + np.array([dx, dy, dz], dtype=np.float64)
+
+        awp = int(ov.get("act_wp") if "act_wp" in ov else r.get("act_wp", 0)) % n
+        act_p = self.track.pts[awp].copy()
+        aim = np.asarray(ov.get("aim") or r.get("aim") or (act_p + np.array([0.0, 0.85, 0.0])), dtype=np.float64)
+        ctype = str(ov.get("type") or r.get("type") or "TrackingCam")
+        fov = float(ov.get("fov") if "fov" in ov else r.get("fov", 34.0))
+        fov_min = float(ov.get("fov_min") if "fov_min" in ov else r.get("fov_min", fov))
+        min_fov = float(ov.get("min_fov") if "min_fov" in ov else r.get("min_fov", 5.0))
+        max_zoom = float(ov.get("max_zoom") if "max_zoom" in ov else r.get("max_zoom", 0.10))
+        flags1 = int(ov.get("flags1") if "flags1" in ov else r.get("flags1", 0))
+        gmask = int(ov.get("groups_mask") if "groups_mask" in ov else r.get("groups_mask", 1 << (group - 1)))
+
+        r_min = float(min(max(self.track.width[awp, 2], self.track.width[awp, 3]), max(self.track.width[awp, 0], self.track.width[awp, 1]) + 2.5)) + 2.5
+        d_other = cam_gen.compute_nonlocal_clearance(act_p, awp, self.track, local_arc_guard=35.0)
+        r_safe = max(r_min, min(14.0, d_other - 4.0))
+
+        return cam_gen.PlacedCam(
+            name=name,
+            cam_type=ctype,
+            group=group,
+            groups_mask=max(1, min(15, gmask)),
+            pos=pos,
+            aim=aim,
+            act_pos=act_p,
+            act_radius=float(r_safe),
+            act_wp=awp,
+            seg_start_wp=int(r.get("seg_s", awp)),
+            seg_end_wp=int(r.get("seg_e", (awp + 10) % n)),
+            fov_min=fov_min,
+            fov_max=fov,
+            flags1=flags1,
+            tracking_rate=18.0,
+            tier="flightpath" if (ctrl_pts and r.get("tier") != "helicam") else str(r.get("tier", "bank")),
+            dy_ground=float(r.get("dy_g", 1.8)),
+            dy_road=float(pos[1] - self.track.pts[awp, 1]),
+            horiz_dist=float(math.hypot(pos[0] - self.track.pts[awp, 0], pos[2] - self.track.pts[awp, 2])),
+            vis_span_m=float(r.get("vis_m", 100.0)),
+            hairpin_clearance=d_other,
+            is_hairpin=bool(self.track.is_hairpin[awp]),
+            is_village=bool(r.get("is_vil", False)),
+            foliage_hits=int(r.get("fol_hits", 0)),
+            movement_rate=mov_rate if ctrl_pts else 0.0,
+            flightpath_anchors=anchors,
+            control_points=ctrl_pts,
+            min_fov=min_fov,
+            max_zoom_factor=max_zoom,
+        )
+
     def regenerate(self, params: dict) -> dict:
         from rf2camtool import cam_gen
 
@@ -2596,17 +3510,26 @@ class ViewerSession:
             raise RuntimeError("Regenerate requires an active TrackLayout / AIWTrack session.")
         with self.lock:
             group = int(params.get("group") or self.active_group)
-            eye_h = float(params.get("eye_height") or self.gen_params.get("eye_height", 1.80))
-            static_r = float(params.get("static_ratio") if "static_ratio" in params else self.gen_params.get("static_ratio", 0.13))
-            fp_r = float(params.get("flightpath_ratio") if "flightpath_ratio" in params else self.gen_params.get("flightpath_ratio", 0.10))
-            fp_style = str(params.get("flightpath_style") or self.gen_params.get("flightpath_style", "dolly"))
-            tc = params.get("target_count")
-            sp = params.get("spacing")
-            tgt_count = cam_gen.compute_target_count(
-                self.track.total_len,
-                int(tc) if tc is not None else None,
-                float(sp) if sp is not None else None,
-            )
+            preset = str(params.get("preset") or self.gen_params.get("preset") or "spectator")
+            scope = str(params.get("scope") or "full")
+            selected_names = {str(s) for s in (params.get("selected_names") or []) if str(s)}
+            defs = cam_gen.get_preset_defaults(preset, self.track.total_len)
+
+            eye_h = float(params["eye_height"]) if "eye_height" in params and params["eye_height"] is not None else float(defs["eye_height"])
+            static_r = float(params["static_ratio"]) if "static_ratio" in params and params["static_ratio"] is not None else float(defs["static_ratio"])
+            zoom_r = float(params["auto_zoom_ratio"]) if "auto_zoom_ratio" in params and params["auto_zoom_ratio"] is not None else float(defs["auto_zoom_ratio"])
+            fp_r = float(params["flightpath_ratio"]) if "flightpath_ratio" in params and params["flightpath_ratio"] is not None else float(defs["flightpath_ratio"])
+            fp_style = str(params.get("flightpath_style") or defs["flightpath_style"])
+            heli_r = float(params["helicam_ratio"]) if "helicam_ratio" in params and params["helicam_ratio"] is not None else float(defs["helicam_ratio"])
+            heli_alt = float(params["heli_altitude"]) if "heli_altitude" in params and params["heli_altitude"] is not None else float(defs["heli_altitude"])
+            heli_off = float(params["heli_offset"]) if "heli_offset" in params and params["heli_offset"] is not None else float(defs["heli_offset"])
+            heli_zoom = bool(params["heli_auto_zoom"]) if "heli_auto_zoom" in params and params["heli_auto_zoom"] is not None else bool(defs["heli_auto_zoom"])
+            path_mode = str(params.get("path_move_mode") or defs.get("path_move_mode", "chase"))
+
+            tc_raw = params.get("target_count")
+            sp_raw = params.get("spacing")
+            tc_val = int(tc_raw) if tc_raw is not None else None
+            sp_val = float(sp_raw) if sp_raw is not None else None
 
             if self.village_mask is None:
                 self.village_mask = cam_gen.detect_village_mask(self.track, self.geom)
@@ -2617,48 +3540,82 @@ class ViewerSession:
                 _, blocks = cam_gen.parse_existing_cam_blocks(src_cam)
                 ref_world = cam_gen.extract_group_positions_world(blocks, group_bit=1 if group != 1 else 2)
 
-            reuse_cache = (
-                self.cand_cache_path is not None
-                and self.cand_cache_path.exists()
-                and abs(eye_h - float(self.gen_params.get("eye_height", 1.80))) < 1e-3
-            )
-            if reuse_cache:
-                cands = cam_gen.load_candidates_cache(self.cand_cache_path)
-            else:
-                cands = cam_gen.generate_candidates(self.track, self.geom, ref_world, self.village_mask, eye_height=eye_h)
-                if self.cand_cache_path is not None:
-                    cam_gen.save_candidates_cache(self.cand_cache_path, cands)
+            cand_cache_dir = self.cand_cache_path.parent if self.cand_cache_path is not None else None
+            self._set_progress(True, 0.08, "Preparing generation...", f"Running {preset} ({scope})...")
 
-            chain = cam_gen.solve_lap_coverage(self.track, cands, target_count=tgt_count)
-            placed = cam_gen.build_placed_cameras(
-                self.track,
-                self.geom,
-                chain,
-                self.village_mask,
-                target_group=group,
-                eye_height=eye_h,
-                static_ratio=static_r,
-                flightpath_ratio=fp_r,
-                flightpath_style=fp_style,
-            )
-            recs = serialize_placed_cams([asdict(c) for c in placed], self.track)
-            self.active_group = group
-            self.group_cams[group] = recs
-            self.gen_params = {
-                "target_count": tgt_count,
-                "spacing": round(float(self.track.total_len) / max(1, len(recs)), 1),
-                "eye_height": eye_h,
-                "static_ratio": static_r,
-                "flightpath_ratio": fp_r,
-                "flightpath_style": fp_style,
-            }
-            self.group_counts = self._compute_group_counts()
-            return {
-                "active_group": group,
-                "group_counts": self.group_counts,
-                "gen_params": self.gen_params,
-                "cams": recs,
-            }
+            def _on_prog(msg: str, frac: float) -> None:
+                self._set_progress(True, 0.10 + 0.80 * max(0.0, min(1.0, float(frac))), "Evaluating line-of-sight...", msg)
+
+            try:
+                if scope == "selected" and selected_names:
+                    raw_cams = params.get("cameras")
+                    if raw_cams is None:
+                        raw_cams = self._load_group_if_needed(group)
+                    existing_placed = [self._record_to_placed(r, group) for r in raw_cams]
+                    placed, regen_names, used_params = cam_gen.regenerate_selected_sectors(
+                        self.track,
+                        self.geom,
+                        existing_placed,
+                        selected_names,
+                        ref_world,
+                        self.village_mask,
+                        preset=preset,
+                        target_group=group,
+                        target_count=tc_val,
+                        spacing=sp_val,
+                        eye_height=eye_h,
+                        static_ratio=static_r,
+                        auto_zoom_ratio=zoom_r,
+                        flightpath_ratio=fp_r,
+                        flightpath_style=fp_style,
+                        helicam_ratio=heli_r,
+                        heli_altitude=heli_alt,
+                        heli_offset=heli_off,
+                        heli_auto_zoom=heli_zoom,
+                        path_move_mode=path_mode,
+                        cand_cache_dir=cand_cache_dir,
+                        progress_cb=_on_prog,
+                    )
+                else:
+                    placed, used_params = cam_gen.generate_preset_group(
+                        self.track,
+                        self.geom,
+                        ref_world,
+                        self.village_mask,
+                        preset=preset,
+                        target_group=group,
+                        target_count=tc_val,
+                        spacing=sp_val,
+                        eye_height=eye_h,
+                        static_ratio=static_r,
+                        auto_zoom_ratio=zoom_r,
+                        flightpath_ratio=fp_r,
+                        flightpath_style=fp_style,
+                        helicam_ratio=heli_r,
+                        heli_altitude=heli_alt,
+                        heli_offset=heli_off,
+                        heli_auto_zoom=heli_zoom,
+                        path_move_mode=path_mode,
+                        cand_cache_dir=cand_cache_dir,
+                        progress_cb=_on_prog,
+                    )
+                    regen_names = [c.name for c in placed]
+
+                self._set_progress(True, 0.94, "Finalizing cameras...", f"Built {len(placed)} camera(s)")
+                recs = serialize_placed_cams([asdict(c) for c in placed], self.track)
+                self.active_group = group
+                self.group_cams[group] = recs
+                self.gen_params = used_params
+                self.group_counts = self._compute_group_counts()
+                return {
+                    "active_group": group,
+                    "group_counts": self.group_counts,
+                    "gen_params": self.gen_params,
+                    "cams": recs,
+                    "regenerated_names": regen_names,
+                }
+            finally:
+                self._set_progress(False, 0.0, "", "")
 
     def apply(self, payload: dict) -> dict:
         from rf2camtool import cam_gen
@@ -2672,72 +3629,13 @@ class ViewerSession:
                 raw_cams = self._load_group_if_needed(group)
             ov_map = (payload.get("overrides") or {})
 
-            n = len(self.track.pts)
             placed_list: list[cam_gen.PlacedCam] = []
             for r in raw_cams:
                 name = str(r["name"])
                 ov = ov_map.get(name, {})
                 if ov.get("delete"):
                     continue
-
-                anchors = [list(map(float, pt)) for pt in (ov.get("flightpath_anchors") if "flightpath_anchors" in ov else (r.get("anchors") or []))]
-                ctrl_pts = cam_gen.interpolate_flightpath(anchors) if len(anchors) >= 2 else []
-                mov_rate = float(ov.get("movement_rate") if "movement_rate" in ov else r.get("mov_rate", 0.0))
-
-                if ctrl_pts:
-                    pos = np.asarray(ctrl_pts[0], dtype=np.float64)
-                    if mov_rate <= 0:
-                        mov_rate = 0.04
-                else:
-                    base_pos = np.asarray(r["pos"], dtype=np.float64)
-                    dx = float(ov.get("dx", 0.0))
-                    dy = float(ov.get("dy", 0.0))
-                    dz = float(ov.get("dz", 0.0))
-                    pos = base_pos + np.array([dx, dy, dz], dtype=np.float64)
-
-                awp = int(ov.get("act_wp") if "act_wp" in ov else r.get("act_wp", 0)) % n
-                act_p = self.track.pts[awp].copy()
-                aim = np.asarray(ov.get("aim") or r.get("aim") or (act_p + np.array([0.0, 0.85, 0.0])), dtype=np.float64)
-                ctype = str(ov.get("type") or r.get("type") or "TrackingCam")
-                fov = float(ov.get("fov") if "fov" in ov else r.get("fov", 34.0))
-                flags1 = int(ov.get("flags1") if "flags1" in ov else r.get("flags1", 0))
-                gmask = int(ov.get("groups_mask") if "groups_mask" in ov else r.get("groups_mask", 1 << (group - 1)))
-
-                r_min = float(min(max(self.track.width[awp, 2], self.track.width[awp, 3]), max(self.track.width[awp, 0], self.track.width[awp, 1]) + 2.5)) + 2.5
-                d_other = cam_gen.compute_nonlocal_clearance(act_p, awp, self.track, local_arc_guard=35.0)
-                r_safe = max(r_min, min(14.0, d_other - 4.0))
-
-                placed_list.append(
-                    cam_gen.PlacedCam(
-                        name=name,
-                        cam_type=ctype,
-                        group=group,
-                        groups_mask=max(1, min(15, gmask)),
-                        pos=pos,
-                        aim=aim,
-                        act_pos=act_p,
-                        act_radius=float(r_safe),
-                        act_wp=awp,
-                        seg_start_wp=int(r.get("seg_s", awp)),
-                        seg_end_wp=int(r.get("seg_e", (awp + 10) % n)),
-                        fov_min=fov,
-                        fov_max=fov,
-                        flags1=flags1,
-                        tracking_rate=18.0,
-                        tier="flightpath" if ctrl_pts else str(r.get("tier", "bank")),
-                        dy_ground=float(r.get("dy_g", 1.8)),
-                        dy_road=float(pos[1] - self.track.pts[awp, 1]),
-                        horiz_dist=float(math.hypot(pos[0] - self.track.pts[awp, 0], pos[2] - self.track.pts[awp, 2])),
-                        vis_span_m=float(r.get("vis_m", 100.0)),
-                        hairpin_clearance=d_other,
-                        is_hairpin=bool(self.track.is_hairpin[awp]),
-                        is_village=bool(r.get("is_vil", False)),
-                        foliage_hits=int(r.get("fol_hits", 0)),
-                        movement_rate=mov_rate if ctrl_pts else 0.0,
-                        flightpath_anchors=anchors,
-                        control_points=ctrl_pts,
-                    )
-                )
+                placed_list.append(self._record_to_placed(r, group, ov))
 
             src_cam = self.out_cam_path if self.out_cam_path.exists() else (self.layout.cam_path if self.layout else None)
             if self.layout and self.layout.source_kind == "mas":
@@ -2822,8 +3720,18 @@ def create_viewer_server(
                 self._send_json(active_session.get_state_dict())
                 return
 
+            if parsed.path == "/api/progress":
+                self._send_json(dict(active_session.progress))
+                return
+
             if parsed.path == "/api/tracks":
-                self._send_json(active_session.list_tracks_info())
+                qs = parse_qs(parsed.query)
+                root_arg = qs.get("rf2_root", [""])[0].strip()
+                try:
+                    info = active_session.list_tracks_info(Path(root_arg) if root_arg else None)
+                    self._send_json(info)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
 
             if parsed.path == "/api/ground":
@@ -2846,7 +3754,7 @@ def create_viewer_server(
                     x = float(qs["x"][0])
                     y = float(qs["y"][0])
                     z = float(qs["z"][0])
-                    r = min(400.0, max(50.0, float(qs.get("r", ["230"])[0])))
+                    r = min(500.0, max(50.0, float(qs.get("r", ["230"])[0])))
                     trees = qs.get("trees", ["1"])[0] not in ("0", "false", "False")
                 except (KeyError, ValueError):
                     self.send_error(HTTPStatus.BAD_REQUEST, "Missing/invalid x, y, z")
@@ -2880,6 +3788,11 @@ def create_viewer_server(
                 if parsed.path == "/api/browse-folder":
                     chosen = browse_folder_native(body.get("initial_dir") or None)
                     self._send_json({"path": chosen})
+                    return
+                if parsed.path == "/api/scan-tracks":
+                    root_raw = str(body.get("rf2_root") or "").strip()
+                    info = active_session.list_tracks_info(Path(root_raw) if root_raw else None)
+                    self._send_json(info)
                     return
                 if parsed.path == "/api/scan-layouts":
                     tpath = Path(str(body.get("track_path", "")).strip())

@@ -22,8 +22,8 @@ Authoring trackside and moving camera sets (`Groups=1..4`) in rF2 DevMode or leg
 flowchart TD
     TRK["Loose Track Dir OR Installed .MAS Dir"] --> DISC["src/rf2camtool/tracks.py\n(Layout Discovery, SearchPath, ModMgr.exe Extract)"]
     DISC --> GMT["src/rf2camtool/gmt.py\n(GMT3 + Lowest-LOD Trees + 25 m CSR Grid)"]
-    DISC --> GEN["src/rf2camtool/cam_gen.py\n(AIW + Foliage Hints + DP + Hairpin Solver + Flightpaths)"]
-    GMT --> CACHE["cache/<slug>/geom_cache.npz & cands_cache.json\n(gitignored)"]
+    DISC --> GEN["src/rf2camtool/cam_gen.py\n(AIW + Foliage/Crowd Exclusion + DP + StaticCam + Flightpaths)"]
+    GMT --> CACHE["cache/<slug>/geom_cache.npz & cands_v3_*.json\n(gitignored)"]
     CACHE --> GEN
     GEN --> CAM["Loose: Backup + Write .CAM\nMAS: Export cache/<slug>/export/*.cam"]
     CACHE --> SRV["src/rf2camtool/cam_viewer.py\n(2D Flightpath Canvas + Fullscreen WASD WebGL 3D Studio)"]
@@ -37,12 +37,13 @@ flowchart TD
 
 | File | Tracked | Responsibility |
 | :--- | :---: | :--- |
-| [`src/rf2camtool/tracks.py`](../src/rf2camtool/tracks.py) | Yes | Discovers multi-layout loose or `.MAS` tracks, resolves `.SCN` `SearchPath=`, locates `ModMgr.exe` to extract `.SCN`/`.AIW`/`.CAM`/`.GDB`/`.GMT` cleanly (plus pure-Python reader for simple unencrypted MAS), and enforces safe export paths for `.MAS` tracks. |
-| [`src/rf2camtool/gmt.py`](../src/rf2camtool/gmt.py) | Yes | Decodes unencrypted GMT3 meshes, classifies `.SCN` instances using generic rF2 flags (`HATTarget`, `CollTarget`, `Render=False`) + non-track-specific patterns, extracts lowest-LOD 3D/billboard trees, builds 2D CSR spatial grids, and exposes `sample_ground_y`, `is_segment_visible`, `check_point_in_foliage`, and `count_foliage_hits`. |
-| [`src/rf2camtool/cam_gen.py`](../src/rf2camtool/cam_gen.py) | Yes | Parses main-branch `.AIW` with track-length-adaptive spacing, evaluates crowd & bank candidates with foliage hints, solves cyclic DP coverage for target camera count/spacing, auto-generates dolly/crane `MovementPath` flightpaths via centripetal Catmull-Rom splines, supports multi-group `Groups` bitmasks & brace-balanced `.CAM` parsing, writes `.CAM` with `_backups/`, and runs the 3-line `--audit-cam` verifier. |
-| [`src/rf2camtool/cam_viewer.py`](../src/rf2camtool/cam_viewer.py) | Yes | Renders interactive North-up 2D Canvas (with `Draw Flightpath` click/drag/insert/delete) + WebGL 3D GMT & crossed-quad tree preview + Fullscreen `WASD`/`Q`/`E`/`LShift`/`LCtrl` free-cam + Active Group banner + linked count/spacing `Regenerate` + `Apply & Save .CAM`. |
-| [`tests/test_cam_gen.py`](../tests/test_cam_gen.py) | Yes | Synthetic track, GMT3/billboard tree, MAS archive, flightpath spline, hairpin audit, and HTTP studio API test suite. |
-| `cache/<slug>/` | **No** | Extracted `.MAS` files, `geom_cache.npz`, `cands_cache.json`, generated studio HTML, and `.MAS` `.CAM` exports. |
+| [`src/rf2camtool/tracks.py`](../src/rf2camtool/tracks.py) | Yes | Discovers multi-layout loose or `.MAS` tracks, persists selected rF2 root (`studio_prefs.json`), resolves `.SCN` `SearchPath=`, locates `ModMgr.exe` to extract `.SCN`/`.AIW`/`.CAM`/`.GDB`/`.GMT` cleanly (plus pure-Python reader for simple unencrypted MAS), and enforces safe export paths for `.MAS` tracks. |
+| [`src/rf2camtool/gmt.py`](../src/rf2camtool/gmt.py) | Yes | Decodes unencrypted GMT3 meshes, classifies `.SCN` instances using generic rF2 flags (`HATTarget`, `CollTarget`, `Render=False`) + non-track-specific patterns, extracts lowest-LOD 3D/billboard trees, builds 2D CSR spatial & `1.5 m` crowd grids, and exposes `sample_ground_y`, `is_segment_visible`, `check_point_in_crowd`, `count_crowd_hits`, `count_near_foliage_hits`, `nearest_crowd_or_foliage_edge`, `check_point_in_foliage(..., full_canopy=True)`, and `count_foliage_hits`. |
+| [`src/rf2camtool/cam_gen.py`](../src/rf2camtool/cam_gen.py) | Yes | Parses main-branch `.AIW`, evaluates front-of-crowd/front-of-foliage bank & TV-crane candidates with strict continuous 10 m LOS, empirical approach/exit DP timing, corner-exit & open-space bias, low direction-aware `StaticCam` promotion (`0.50 m`..eye height) with view-cone checks, terrain-verified intercept `Chase` (`Flags1 +2`, `0.40–0.65`) vs `fixed_mps` Helicam & roadside Catmull-Rom `MovementPath` flightpaths, emits `MinimumFOV`/`MaximumZoomFactor` & multi-group `Groups` bitmasks, writes `.CAM` with `_backups/`, and runs 3-line audits. |
+| [`src/rf2camtool/cam_viewer.py`](../src/rf2camtool/cam_viewer.py) | Yes | Renders interactive North-up 2D Canvas (click/`LCtrl+Click` multi-select + `Draw Flightpath` splines) + WebGL 3D GMT & translucent tree preview + live horizontal progress bar polling `/api/progress` (with single-line `LOS progress` readout) + Fullscreen `WASD`/`Q`/`E`/`LShift`/`LCtrl` free-cam + separated Scan/Open Track Picker + 3-step Regenerate Wizard (`Path Move Mode`) + Inspector/Bulk `Chase Path (+2)` controls + `Apply & Save .CAM`. |
+| [`tests/test_cam_gen.py`](../tests/test_cam_gen.py) | Yes | Synthetic track, GMT3/billboard tree, front-of-crowd & sightline exclusion, terrain-verified Helicam, Chase vs Fixed `MovementPath`, MAS archive, `/api/progress`, and HTTP studio API test suite. |
+| [`CHANGELOG.md`](../CHANGELOG.md) | Yes | Track-agnostic Keep-a-Changelog release history. |
+| `cache/<slug>/` | **No** | Extracted `.MAS` files, `geom_cache.npz`, `cands_v3_*.json`, generated studio HTML, and `.MAS` `.CAM` exports. |
 
 ---
 
@@ -55,7 +56,9 @@ flowchart TD
   - `yaw = atan2(-d.x, d.z) mod 2π`
 - **`Groups=<bitmask>`:** Bits `1, 2, 4, 8` correspond to Groups `1..4` and can be OR'd (`Groups=3` shares a camera in both Group 1 and Group 2).
 - **Fixed FOV vs Auto-Zoom:** Keeping `Flags1` bit `0` (`1`) OFF holds fixed FOV while permitting `4` (Shake), `8` (Handheld), and `12` (`4+8`).
-- **`MovementPath`:** `TrackingCam` blocks with `MovementRate=(...)` contain a nested `MovementPath { ControlPoint=(...) }` block — parsers must track `{`/`}` brace depth rather than matching `[^}]*`.
+- **`MovementPath` & `Flags1` Chase Bit (`+2`):** `TrackingCam` blocks with active `MovementPath { ControlPoint=(...) }` omit `ValidPaths=(0)` and interpret `MovementRate=(...)` according to `Flags1` bit 1 (`2`):
+  - **Chase ON (`Flags1 |= 2`, default `chase` mode):** `MovementRate` multiplies target car speed along the spline (`~0.40–0.65` for intercept Helicam sweeps that start `~16%` ahead so the car catches and overtakes cleanly; `~0.12–0.30` for roadside dollies/cranes).
+  - **Chase OFF (`fixed_mps` mode):** `MovementRate` is an absolute travel speed in `m/s` along `MovementPath` (`~18–32 m/s` Helicam; `~1.8–5.0 m/s` dolly/crane). Small values like `0.04` without `+2` move at only `4 cm/s` and look visually stationary.
 
 ### 4.2 Coordinate Handedness Across Renderers
 - **rF2 World `(X, Y-up, Z)` (Direct3D LH):** `+X = East`, `+Y = Up`, `+Z = North`.
@@ -67,13 +70,14 @@ flowchart TD
 - **32-bit index flag (`u1 & 0x100`):** Meshes with `u1 & 0x100` use 32-bit `<u4` indices even when `nv <= 65,535`; multi-submesh meshes can keep 16-bit `<u2` indices even above `65,535` total vertices.
 - **Multi-submesh `base_vertex` table:** Both legacy (`0x374`) and DX11 (`0x3c8`) GMT3 headers store a `156`-byte-per-submesh record table starting at byte offset `888` (`0x378`), with `(s_nv=w[1], s_ni=w[3], base_v=w[6], base_i=w[8])`. When a submesh's indices are local (`< s_nv`), `base_v` is added to `idx[base_i : base_i + s_ni]`.
 - **Direct vs end-relative validation:** Evaluates direct (`4 + voff`, `4 + ioff`, handling trailing animation/footer bytes) and end-relative (`4 + u0 - ni*idx_size`, handling DX11 shifted offsets) candidates against finite bounds and the header AABB (`bbox_err < 0.05` short-circuit).
-- **Cache versioning:** `geom_cache.npz` embeds `cache_version = 2` (`GEOM_CACHE_VERSION`); older caches auto-rebuild on load.
+- **Cache versioning:** `geom_cache.npz` embeds `cache_version = 3` (`GEOM_CACHE_VERSION`); older caches auto-rebuild on load (`1.5 m` crowd grid). Candidate caches use `cands_v3_*.json`.
 - **Lowest-LOD Trees:** `.SCN` tree instances with multiple `MeshFile=` LODs choose the lowest-detail mesh (largest `LODOut` / `2D`/`billboard` naming). Single high-poly 3D tree meshes are strided to `<= 4,000` triangles for preview & grid efficiency.
-- **Billboard Tree Quads:** Camera-facing billboard tree GMTs pack 4 collapsed quad vertices at each tree's ground origin and encode `(±half_width, height)` in the final 2 vertex floats (`stride >= 24`). `rf2camtool` decodes these real dimensions to drive both foliage spawn exclusion / soft LOS penalties and crossed-quad 3D preview proxies.
+- **Billboard Tree Quads & Full-Canopy / Crowd Exclusion:** Camera-facing billboard tree GMTs pack 4 collapsed quad vertices at each tree's ground origin and encode `(±half_width, height)` in the final 2 vertex floats (`stride >= 24`). `rf2camtool` decodes these real dimensions to drive full-canopy foliage exclusion (`half_width * 1.05 + 0.8 m` + padded 3D foliage triangle AABBs via `check_point_in_foliage(..., full_canopy=True)`), spectator/crowd exclusion (`check_point_in_crowd(..., min_dist=2.2)` via 2D CSR crowd grid), soft LOS penalties, and crossed-quad 3D preview proxies.
 
-### 4.4 `.AIW` Guards & Hairpin Invariants
+### 4.4 `.AIW` Guards, Continuous LOS & Eye-Level Placement Invariants
 - Strip trailing `//` comments before parsing and flush waypoint records when `wp_pos=` begins.
 - Clamp open-cliff `30.0 m` `wp_width`/`wp_dwidth` sentinels via `min(far_or_coll, road + 2.5 m)`.
+- Spectator eye-level placement detects front crowd/foliage edges via `nearest_crowd_or_foliage_edge`, places viewpoints strictly *in front* of 2D spectator cutouts and shrubs (`0.10–3.2 m` off road edges), hard-rejects sightlines crossing crowd cutouts (`count_crowd_hits`) or shrubs within `9 m` of the lens (`count_near_foliage_hits`), enforces strict continuous `10 m` LOS without skipping occluded gaps, targets empirical approach/exit splits (`~30–40%` approach / `~60–70%` exit), favors corner exits & open stretches (`1.35x` DP spacing boost), and promotes occluded/one-sided points into direction-aware low `StaticCam` shots (`[0.50 m, eye_height]`, sliding downstream `StaticCam` activation forward near `-10..0 m` so preceding cameras are never cut short, with view-cone checks).
 - Every placed camera enforces `R_min <= ActRadius <= min(14.0, D_other - 4.0, 0.5 * d_peer - 3.0)` and passes `left`/`center`/`right` traversal with zero disconnected sphere hits and zero monotonic violations.
 
 ---
@@ -81,9 +85,14 @@ flowchart TD
 ## 5. Studio Controls & Usage
 
 ### Interactive 2D + 3D Studio Controls
-- **Instant Zero-Arg Browser Studio & Track Picker:** Running `uv run rf2-cam-viewer` (or `launch_studio.bat`) boots immediately unloaded and opens `#trackModal` in the browser with a native OS folder picker (`/api/browse-folder`), auto-detected DevMode & Installed `.MAS` tracks (`/api/tracks`), multi-layout selection (`/api/scan-layouts`), and live studio hydration (`/api/load-track`).
-- **Active Group Switcher (`G1`–`G4`):** Color-coded top banner displays the active group and allows switching or regenerating groups `1..4`, plus per-camera `G1/G2/G3/G4` sharing checkboxes.
-- **Linked Regenerate Drawer:** Adjusting `Target Cameras` updates `Avg Spacing (m)` (`round(track_len / count)`), and adjusting spacing updates target camera count automatically.
+- **Separated Scan & Open Track Picker (`#trackModal`):** `Scan rF2 Tracks` (`POST /api/scan-tracks`) scans both `ModDev\Locations` and `Installed\Locations` inside detected/selected rFactor 2 roots (persisting custom roots in `cache/studio_prefs.json`), while `Open Selected` opens the highlighted track & layout cleanly into the editor (double-clicking also opens).
+- **Active Group Switcher (`G1`–`G4`):** Color-coded top banner displays the active group and allows switching or regenerating groups `1..4`, plus per-camera and bulk `G1/G2/G3/G4` sharing checkboxes.
+- **3-Step Regenerate Wizard (`#regenModal`):** Walk through **Style & Scope → Tune Parameters (`Path Move Mode`: `chase` vs `fixed_mps`) → Review & Generate** (or `Quick Generate (Defaults)`) across 4 camera presets:
+  - **`TV Cameras` (`tv`):** Elevated broadcast cranes (`4.5–9 m`), prolonged straight-section spacing, `StaticCam` + `TrackingCam` mix, and dynamic Auto-Zoom (`Flags1 |= 1`, `MinimumFOV`, `MaximumZoomFactor`).
+  - **`Spectator Eye-Level` (`spectator`):** Trackside human eye-level viewpoints (`1.8 m`) adjacent to crowd volumes and tight road edges with full-canopy foliage/crowd exclusion, low `[0.50 m, eye_height]` `StaticCam` shots on occluded corners, and optional dolly/crane `MovementPath`.
+  - **`Helicam` (`helicam`):** Aerial helicopter passes (`25–45 m` altitude) spanning prolonged sections smoothly via Catmull-Rom `MovementPath` splines (`Flags1 |= 2` Chase speed scaling by default).
+  - **`TV + Helicam` (`tv_helicam`):** Blends elevated TV cranes on corners with sweeping aerial Helicam passes across open sections.
+- **Multi-Select & Bulk Edit (`LCtrl+Click` / `Shift+Click`):** Select multiple cameras on either the 2D map or camera list to open the Bulk Edit panel: tri-state group checkboxes (`G1–G4`), **`Regenerate Selected (N)`** (runs the Regenerate Wizard scoped to the selected lap sectors while preserving unselected cameras), Delete/Restore toggles, and batch Type/FOV/Auto-Zoom/Chase Path (`+2`)/dY edits.
 - **2D Flightpath Drawing:** Toggle `Draw Flightpath` (or `+ New Flightpath Cam`) to click ground-snapped anchors on the map (`> 2` points auto-smooth via centripetal Catmull-Rom splines), drag anchors, click segment midpoints to insert, right-click to delete, or snap an anchor to your current 3D free-cam position (`Snap Path Pt`).
 - **Fullscreen 3D Editor (`F`):** Toggles fullscreen WebGL preview with optional `Trees` lowest-LOD translucent layer (`<2I` opaque + tree binary `/api/mesh` payload rendered with `depthMask=false` at default `50%` opacity and a live `0%–100%` opacity slider), full `act_wp[k] -> act_wp[k+1]` car playback span, `>4 px` drag threshold on `TrackingCam`, and automatic `Free-Look` reset when exiting fullscreen, switching cameras, or pressing Play:
   - `W/A/S/D`: Move horizontal forward/strafe left/back/strafe right

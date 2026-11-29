@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to `rF2camtool` are documented in this file. The project remains 100% track-agnostic and operates across both loose ModDev track folders and `.MAS`-packed Installed locations.
+
+## [0.3.0] - 2026-11-29
+
+### Added
+- **Live Horizontal Progress Bar & `/api/progress` Endpoint:** Displays real-time horizontal loading bars inside the studio header, track picker modal, and regeneration wizard, polling `/api/progress` every `250 ms` and rendering live single-line `LOS progress: <done>/<total> (valid=<n>)` updates directly on the bar.
+- **Dense Crowd Grid, Sightline Raycasting & Front-Edge Probing (`GEOM_CACHE_VERSION = 3`):**
+  - Tightened `extract_crowd_anchors` deduplication to `1.5 m`.
+  - Added `count_crowd_hits`, `count_near_foliage_hits`, and `nearest_crowd_or_foliage_edge` on `SpatialTrackGeometry`.
+- **Empirical Timing & `Chase` Path Controls (`Flags1 +2`):**
+  - Calibrated `TrackingCam` and `StaticCam` activation/hold rules across 15 diverse track `.CAM`/`.AIW` datasets.
+  - Added `#ovChasePath` (`Chase Path (+2)`), `#bkChase` bulk selector, and `#wzPathMode` (`chase` vs `fixed_mps`) wizard control, plus `cands_v3_*.json` candidate cache versioning.
+
+### Changed
+- **Spectator Eye-Level Placement:** Allows placement down to `0.10 m` off road edges, places Tier-1/Tier-2 viewpoints strictly *in front* of 2D spectator cutouts and roadside foliage, and hard-rejects eye-level candidates whose sightline passes through crowd cutouts or shrubs within `9 m` of the lens.
+- **Direction-Aware `StaticCam` Activation & Low Height:** Downstream-aimed `StaticCam`s slide activation forward near/at the camera (`-10..0 m`) and extend the preceding camera cleanly instead of cutting it short; upstream `StaticCam`s keep clean oncoming approach distance and cut shortly after pass-through; all auto-placed `StaticCam`s lower into `[0.50 m, eye_height]` with `+0.20 m` kerb/wall LOS step-up and view-cone checks.
+- **Terrain-Verified Intercept Helicams:** Evaluates left/right/inner lateral profiles with `+10 m` vertical ridge-avoidance lifts and vertical spline smoothing to maximize full-pass LOS, pacing at `0.40–0.65×` car speed (`Flags1 |= 2`) in `chase` mode (or `18–32 m/s` in `fixed_mps`) while starting `~16%` ahead so the car overtakes the helicopter cleanly.
+
+## [0.2.0] - 2026-11-29
+
+### Added
+- **Browser-First Studio & Separated Track Picker:** Zero-argument `rf2-cam-viewer` launch with separate `Scan rF2 Tracks` (`ModDev` + `Installed` `.MAS`) and `Open Selected` buttons plus persistent custom root storage (`studio_prefs.json`).
+- **4-Preset Regenerate Wizard & Multi-Select Bulk Editing:** Step-by-step generator supporting `TV Cameras`, `Spectator Eye-Level`, `Helicam`, and `TV + Helicam`, plus `LCtrl+Click`/`Shift+Click` sector regeneration and batch property editing.
+- **Interactive 2D Flightpaths & Fullscreen `WASD+Q/E` 3D Preview:** Centripetal Catmull-Rom spline editor, lowest-LOD billboard tree decoding, translucent 50% tree WebGL overlay, and `Fixed` vs `Auto-Zoom` FOV simulation.
+
+## [0.1.0] - 2026-11-28
+
+### Added
+- Initial track-agnostic GMT3 binary decoder, 2D CSR spatial grid, cyclic DP lap camera solver with hairpin `ActivationRadius` safety guards, 3-line `.CAM` auditor, and prototype WebGL 3D peek viewer.

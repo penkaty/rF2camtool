@@ -14,7 +14,7 @@ import numpy as np
 
 CELL_SIZE = 25.0
 KEY_BIAS = 100_000
-GEOM_CACHE_VERSION = 2
+GEOM_CACHE_VERSION = 3
 
 DEFAULT_GROUND_RE = re.compile(
     r"^(?:racesurface|terrain|vis[-_]?terrain|ground|track_?surface|road|asphalt|gravel|infield|grass|kerb|curb)",
@@ -399,7 +399,7 @@ def classify_scn_meshes(
     return {"ground": ground, "buildings": buildings, "crowds": crowds, "trees": trees}
 
 
-def extract_crowd_anchors(crowd_entries: list[tuple[Path, np.ndarray]], dedup_cell: float = 4.0) -> np.ndarray:
+def extract_crowd_anchors(crowd_entries: list[tuple[Path, np.ndarray]], dedup_cell: float = 1.5) -> np.ndarray:
     """Extract deduplicated world-space (x, y, z) spectator anchor points from crowd meshes."""
     raw_pts: list[np.ndarray] = []
     for p, pos_off in crowd_entries:
@@ -640,6 +640,11 @@ class SpatialTrackGeometry:
                 bb_xz, self.cell_size
             )
 
+        crowd_xz = self.crowd_pts[:, [0, 2]] if len(self.crowd_pts) else np.empty((0, 2), dtype=np.float32)
+        self.cgrid_keys, self.cgrid_starts, self.cgrid_counts, self.cgrid_ids = _build_point_grid(
+            crowd_xz, self.cell_size
+        )
+
     def save_cache(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
@@ -808,26 +813,62 @@ class SpatialTrackGeometry:
         y_hits = v0[hit, 1] + u[hit] * (v1[hit, 1] - v0[hit, 1]) + v[hit] * (v2[hit, 1] - v0[hit, 1])
         return bool(np.any((y_hits >= p[1] - 0.2) & (y_hits <= p[1] + 10.0)))
 
-    def check_point_in_foliage(self, p: np.ndarray, trunk_margin: float = 1.8) -> bool:
-        """Hard spawn-exclusion check: True if p sits inside a tree trunk/canopy volume."""
+    def check_point_in_crowd(self, p: np.ndarray, min_dist: float = 2.2) -> bool:
+        """Hard spawn-exclusion check: True if p sits within min_dist horizontally of any crowd/spectator mesh."""
+        if len(self.crowd_pts) == 0:
+            return False
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        pad = max(1.0, float(min_dist))
+        c_ids = _lookup_csr_box(
+            self.cgrid_keys,
+            self.cgrid_starts,
+            self.cgrid_counts,
+            self.cgrid_ids,
+            self.cell_size,
+            x - pad,
+            x + pad,
+            z - pad,
+            z + pad,
+        )
+        if len(c_ids) == 0:
+            return False
+        cpts = self.crowd_pts[c_ids]
+        dxz = np.hypot(cpts[:, 0] - x, cpts[:, 2] - z)
+        in_y = (y >= cpts[:, 1] - 0.5) & (y <= cpts[:, 1] + 3.2)
+        return bool(np.any((dxz < pad) & in_y))
+
+    def check_point_in_foliage(self, p: np.ndarray, trunk_margin: float = 2.2, full_canopy: bool = True) -> bool:
+        """Hard spawn-exclusion check: True if p sits inside a tree/bush trunk or canopy volume."""
         x, y, z = float(p[0]), float(p[1]), float(p[2])
         if len(self.tree_billboards) > 0:
-            bb_ids = self._query_box_billboards(x - 6.0, x + 6.0, z - 6.0, z + 6.0)
+            bb_ids = self._query_box_billboards(x - 18.0, x + 18.0, z - 18.0, z + 18.0)
             if len(bb_ids) > 0:
                 bbs = self.tree_billboards[bb_ids]
-                radii = np.minimum(np.maximum(1.5, bbs[:, 3] * 0.45), 3.0)
+                if full_canopy:
+                    radii = np.maximum(2.2, bbs[:, 3] * 1.05 + 0.8)
+                    in_y = (y >= bbs[:, 1] - 0.5) & (y <= bbs[:, 1] + bbs[:, 4] + 1.0)
+                else:
+                    radii = np.minimum(np.maximum(1.5, bbs[:, 3] * 0.45), 3.0)
+                    in_y = (y >= bbs[:, 1] - 0.5) & (y <= bbs[:, 1] + bbs[:, 4] + 0.5)
                 dxz = np.hypot(bbs[:, 0] - x, bbs[:, 2] - z)
-                in_y = (y >= bbs[:, 1] - 0.5) & (y <= bbs[:, 1] + bbs[:, 4] + 0.5)
                 if bool(np.any((dxz <= radii) & in_y)):
                     return True
 
         if len(self.tree_tris) > 0:
-            tt_ids = self._query_box_tree_tris(x - trunk_margin, x + trunk_margin, z - trunk_margin, z + trunk_margin)
+            pad = max(1.0, float(trunk_margin))
+            tt_ids = self._query_box_tree_tris(x - pad, x + pad, z - pad, z + pad)
             if len(tt_ids) > 0:
-                mids = self.tree_tri_mids[tt_ids]
-                dxz = np.hypot(mids[:, 0] - x, mids[:, 2] - z)
-                in_y = (y >= self.tree_tri_min[tt_ids, 1] - 0.5) & (y <= self.tree_tri_max[tt_ids, 1] + 0.5)
-                if bool(np.any((dxz <= trunk_margin) & in_y)):
+                t_min = self.tree_tri_min[tt_ids]
+                t_max = self.tree_tri_max[tt_ids]
+                hit_box = (
+                    (x >= t_min[:, 0] - pad)
+                    & (x <= t_max[:, 0] + pad)
+                    & (z >= t_min[:, 2] - pad)
+                    & (z <= t_max[:, 2] + pad)
+                    & (y >= t_min[:, 1] - 0.5)
+                    & (y <= t_max[:, 1] + 1.0)
+                )
+                if bool(np.any(hit_box)):
                     return True
 
         return False
@@ -959,6 +1000,153 @@ class SpatialTrackGeometry:
 
         return min(max_hits, hits)
 
+    def count_crowd_hits(self, p0: np.ndarray, p1: np.ndarray, radius: float = 1.6, max_hits: int = 4) -> int:
+        """Count crowd/spectator cutout hits intersecting segment p0 -> p1."""
+        if len(self.crowd_pts) == 0:
+            return 0
+        dx = float(p1[0] - p0[0])
+        dy = float(p1[1] - p0[1])
+        dz = float(p1[2] - p0[2])
+        seg_xz2 = dx * dx + dz * dz
+        if seg_xz2 <= 1e-4:
+            return 0
+
+        cells = self._dda_cells(p0, p1)
+        c_chunks = [
+            _lookup_csr_cell(self.cgrid_keys, self.cgrid_starts, self.cgrid_counts, self.cgrid_ids, cx, cz)
+            for cx, cz in cells
+        ]
+        c_chunks = [c for c in c_chunks if len(c)]
+        if not c_chunks:
+            return 0
+        c_ids = c_chunks[0] if len(c_chunks) == 1 else np.unique(np.concatenate(c_chunks))
+        cpts = self.crowd_pts[c_ids]
+        t = ((cpts[:, 0] - p0[0]) * dx + (cpts[:, 2] - p0[2]) * dz) / seg_xz2
+        in_t = (t >= 0.02) & (t <= 0.98)
+        if not np.any(in_t):
+            return 0
+        t_c = t[in_t]
+        c_sub = cpts[in_t]
+        px = p0[0] + t_c * dx
+        py = p0[1] + t_c * dy
+        pz = p0[2] + t_c * dz
+        dxz = np.hypot(px - c_sub[:, 0], pz - c_sub[:, 2])
+        in_y = (py >= c_sub[:, 1] - 0.3) & (py <= c_sub[:, 1] + 2.4)
+        return min(max_hits, int(np.sum((dxz <= float(radius)) & in_y)))
+
+    def count_near_foliage_hits(self, p0: np.ndarray, p1: np.ndarray, max_dist_m: float = 10.0) -> int:
+        """Count foliage hits within the first max_dist_m along segment p0 -> p1 (immediate lens obstruction)."""
+        if len(self.tree_billboards) == 0 and len(self.tree_tris) == 0:
+            return 0
+        d = p1 - p0
+        seg_len = float(np.linalg.norm(d))
+        if seg_len <= 1e-4:
+            return 0
+        frac = min(1.0, float(max_dist_m) / seg_len)
+        p_near = (p0 + d * frac).astype(np.float32)
+        return self.count_foliage_hits(p0, p_near)
+
+    def nearest_crowd_or_foliage_edge(
+        self,
+        p_road: np.ndarray,
+        side_vec: np.ndarray,
+        tang_vec: np.ndarray,
+        road_w: float,
+        max_extra: float = 12.0,
+    ) -> float | None:
+        """Return distance beyond road_w to the front edge of the nearest crowd/foliage obstacle on that side."""
+        if len(self.crowd_pts) == 0 and len(self.tree_billboards) == 0 and len(self.tree_tris) == 0:
+            return None
+        sx, sz = float(side_vec[0]), float(side_vec[2])
+        sn = math.hypot(sx, sz)
+        tx, tz = float(tang_vec[0]), float(tang_vec[2])
+        tn = math.hypot(tx, tz)
+        if sn < 1e-4 or tn < 1e-4:
+            return None
+        sx, sz = sx / sn, sz / sn
+        tx, tz = tx / tn, tz / tn
+
+        qx = float(p_road[0]) + sx * (float(road_w) + max_extra * 0.5)
+        qz = float(p_road[2]) + sz * (float(road_w) + max_extra * 0.5)
+        qy = float(p_road[1])
+        box_r = max_extra * 0.65 + 5.0
+        best_front: float | None = None
+
+        if len(self.crowd_pts) > 0:
+            c_ids = _lookup_csr_box(
+                self.cgrid_keys,
+                self.cgrid_starts,
+                self.cgrid_counts,
+                self.cgrid_ids,
+                self.cell_size,
+                qx - box_r,
+                qx + box_r,
+                qz - box_r,
+                qz + box_r,
+            )
+            if len(c_ids) > 0:
+                cpts = self.crowd_pts[c_ids]
+                rx = cpts[:, 0] - float(p_road[0])
+                rz = cpts[:, 2] - float(p_road[2])
+                along = rx * tx + rz * tz
+                side_d = rx * sx + rz * sz
+                ok = (
+                    (np.abs(along) <= 3.5)
+                    & (side_d > road_w - 0.5)
+                    & (side_d <= road_w + max_extra)
+                    & (cpts[:, 1] >= qy - 2.0)
+                    & (cpts[:, 1] <= qy + 5.5)
+                )
+                if np.any(ok):
+                    front = float(np.min(side_d[ok] - 1.4))
+                    best_front = front if best_front is None else min(best_front, front)
+
+        if len(self.tree_billboards) > 0:
+            bb_ids = self._query_box_billboards(qx - box_r, qx + box_r, qz - box_r, qz + box_r)
+            if len(bb_ids) > 0:
+                bbs = self.tree_billboards[bb_ids]
+                rx = bbs[:, 0] - float(p_road[0])
+                rz = bbs[:, 2] - float(p_road[2])
+                along = rx * tx + rz * tz
+                side_d = rx * sx + rz * sz
+                r_bb = np.maximum(1.8, bbs[:, 3] * 1.0 + 0.4)
+                ok = (
+                    (np.abs(along) <= 3.5)
+                    & (side_d > road_w - 0.5)
+                    & (side_d <= road_w + max_extra)
+                    & (bbs[:, 1] <= qy + 3.0)
+                    & (bbs[:, 1] + bbs[:, 4] >= qy + 0.3)
+                )
+                if np.any(ok):
+                    front = float(np.min(side_d[ok] - r_bb[ok]))
+                    best_front = front if best_front is None else min(best_front, front)
+
+        if len(self.tree_tris) > 0:
+            tt_ids = self._query_box_tree_tris(qx - box_r, qx + box_r, qz - box_r, qz + box_r)
+            if len(tt_ids) > 0:
+                t_min = self.tree_tri_min[tt_ids]
+                t_max = self.tree_tri_max[tt_ids]
+                tc = 0.5 * (t_min + t_max)
+                half_ext = 0.5 * np.hypot(t_max[:, 0] - t_min[:, 0], t_max[:, 2] - t_min[:, 2])
+                rx = tc[:, 0] - float(p_road[0])
+                rz = tc[:, 2] - float(p_road[2])
+                along = rx * tx + rz * tz
+                side_d = rx * sx + rz * sz
+                ok = (
+                    (np.abs(along) <= 3.5)
+                    & (side_d > road_w - 0.5)
+                    & (side_d <= road_w + max_extra)
+                    & (t_min[:, 1] <= qy + 3.2)
+                    & (t_max[:, 1] >= qy + 0.2)
+                )
+                if np.any(ok):
+                    front = float(np.min(side_d[ok] - np.maximum(0.8, half_ext[ok])))
+                    best_front = front if best_front is None else min(best_front, front)
+
+        if best_front is None:
+            return None
+        return max(0.0, best_front - float(road_w))
+
     def is_segment_visible(
         self,
         p0: np.ndarray,
@@ -1080,7 +1268,7 @@ def build_or_load_track_geometry(
 
     verts = np.vstack(vert_chunks).astype(np.float32, copy=False) if vert_chunks else np.empty((0, 3), dtype=np.float32)
     tris = np.vstack(tri_chunks).astype(np.int32, copy=False) if tri_chunks else np.empty((0, 3), dtype=np.int32)
-    crowd_pts = extract_crowd_anchors(classes["crowds"], dedup_cell=4.0)
+    crowd_pts = extract_crowd_anchors(classes["crowds"], dedup_cell=1.5)
 
     tree_v_chunks: list[np.ndarray] = []
     tree_t_chunks: list[np.ndarray] = []

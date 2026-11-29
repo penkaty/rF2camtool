@@ -529,6 +529,15 @@ def select_single_layout(
     )
 
 
+def is_rf2_install_root(path: Path) -> bool:
+    """Return True if path looks like an rFactor 2 installation root directory."""
+    try:
+        rp = path.resolve()
+    except OSError:
+        return False
+    return (rp / "ModDev" / "Locations").is_dir() or (rp / "Installed" / "Locations").is_dir()
+
+
 def find_rf2_install_roots(explicit_root: Path | None = None) -> list[Path]:
     """Discover rFactor 2 installation folders containing ModDev/Locations or Installed/Locations."""
     candidates: list[Path] = []
@@ -634,6 +643,20 @@ def load_studio_prefs(cache_root: Path = Path("cache")) -> dict:
         return {"recent_tracks": recent[:10], "rf2_root": data.get("rf2_root")}
     except (OSError, ValueError):
         return {"recent_tracks": [], "rf2_root": None}
+
+
+def save_rf2_root(
+    rf2_root: Path,
+    *,
+    cache_root: Path = Path("cache"),
+) -> dict:
+    """Persist an rFactor 2 installation root path in cache/studio_prefs.json without dropping recent_tracks."""
+    prefs = load_studio_prefs(cache_root)
+    prefs["rf2_root"] = str(rf2_root.resolve())
+    pref_path = cache_root / "studio_prefs.json"
+    pref_path.parent.mkdir(parents=True, exist_ok=True)
+    pref_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+    return prefs
 
 
 def save_recent_track(
