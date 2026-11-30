@@ -593,9 +593,15 @@ class SpatialTrackGeometry:
             v2 = verts[tris[:, 2]]
             self.tri_min = np.minimum(np.minimum(v0, v1), v2)
             self.tri_max = np.maximum(np.maximum(v0, v1), v2)
+            self.tri_v0 = np.ascontiguousarray(v0, dtype=np.float32)
+            self.tri_e1 = np.ascontiguousarray(v1 - v0, dtype=np.float32)
+            self.tri_e2 = np.ascontiguousarray(v2 - v0, dtype=np.float32)
         else:
             self.tri_min = np.empty((0, 3), dtype=np.float32)
             self.tri_max = np.empty((0, 3), dtype=np.float32)
+            self.tri_v0 = np.empty((0, 3), dtype=np.float32)
+            self.tri_e1 = np.empty((0, 3), dtype=np.float32)
+            self.tri_e2 = np.empty((0, 3), dtype=np.float32)
 
         self.tree_verts = (
             tree_verts.astype(np.float32, copy=False)
@@ -837,7 +843,7 @@ class SpatialTrackGeometry:
         in_y = (y >= cpts[:, 1] - 0.5) & (y <= cpts[:, 1] + 3.2)
         return bool(np.any((dxz < pad) & in_y))
 
-    def check_point_in_foliage(self, p: np.ndarray, trunk_margin: float = 2.2, full_canopy: bool = True) -> bool:
+    def check_point_in_foliage(self, p: np.ndarray, trunk_margin: float = 1.5, full_canopy: bool = True) -> bool:
         """Hard spawn-exclusion check: True if p sits inside a tree/bush trunk or canopy volume."""
         x, y, z = float(p[0]), float(p[1]), float(p[2])
         if len(self.tree_billboards) > 0:
@@ -1154,51 +1160,79 @@ class SpatialTrackGeometry:
         t_min: float = 0.02,
         t_max: float = 0.985,
     ) -> bool:
-        """Fast single-segment Moller-Trumbore visibility check using 2D DDA cell traversal."""
-        tri_ids = self._query_ray_cells_tris(p0, p1)
-        if len(tri_ids) == 0:
+        """Fast single-segment Moller-Trumbore visibility check using 2D DDA cell traversal with early exit."""
+        if len(self.tris) == 0:
             return True
 
-        seg_min = np.minimum(p0, p1)
-        seg_max = np.maximum(p0, p1)
-        sub = (
-            (self.tri_max[tri_ids, 0] >= seg_min[0])
-            & (self.tri_min[tri_ids, 0] <= seg_max[0])
-            & (self.tri_max[tri_ids, 2] >= seg_min[2])
-            & (self.tri_min[tri_ids, 2] <= seg_max[2])
-            & (self.tri_max[tri_ids, 1] >= seg_min[1])
-            & (self.tri_min[tri_ids, 1] <= seg_max[1])
-        )
-        cand = tri_ids[sub]
-        if len(cand) == 0:
-            return True
+        p0x, p0y, p0z = float(p0[0]), float(p0[1]), float(p0[2])
+        p1x, p1y, p1z = float(p1[0]), float(p1[1]), float(p1[2])
+        dx, dy, dz = p1x - p0x, p1y - p0y, p1z - p0z
+        seg_min_x, seg_max_x = (p0x, p1x) if p0x <= p1x else (p1x, p0x)
+        seg_min_y, seg_max_y = (p0y, p1y) if p0y <= p1y else (p1y, p0y)
+        seg_min_z, seg_max_z = (p0z, p1z) if p0z <= p1z else (p1z, p0z)
 
-        t_idx = self.tris[cand]
-        v0 = self.verts[t_idx[:, 0]]
-        v1 = self.verts[t_idx[:, 1]]
-        v2 = self.verts[t_idx[:, 2]]
-        e1 = v1 - v0
-        e2 = v2 - v0
-        d = p1 - p0
+        tri_min = self.tri_min
+        tri_max = self.tri_max
+        tri_v0 = self.tri_v0
+        tri_e1 = self.tri_e1
+        tri_e2 = self.tri_e2
 
-        pvec = np.cross(d, e2)
-        det = np.einsum("ij,ij->i", e1, pvec)
-        ok = np.abs(det) > 1e-6
-        if not np.any(ok):
-            return True
-        inv_det = 1.0 / det[ok]
-        tvec = p0 - v0[ok]
-        u = np.einsum("ij,ij->i", tvec, pvec[ok]) * inv_det
-        ok_u = (u >= 0.0) & (u <= 1.0)
-        if not np.any(ok_u):
-            return True
-        qvec = np.cross(tvec[ok_u], e1[ok][ok_u])
-        v = np.einsum("j,ij->i", d, qvec) * inv_det[ok_u]
-        ok_uv = (v >= 0.0) & (u[ok_u] + v <= 1.0)
-        if not np.any(ok_uv):
-            return True
-        t_hit = np.einsum("ij,ij->i", e2[ok][ok_u][ok_uv], qvec[ok_uv]) * inv_det[ok_u][ok_uv]
-        return not bool(np.any((t_hit > t_min) & (t_hit < t_max)))
+        for cx, cz in self._dda_cells(p0, p1):
+            tri_ids = self._query_cell_tris(cx, cz)
+            if len(tri_ids) == 0:
+                continue
+
+            sub = (
+                (tri_max[tri_ids, 0] >= seg_min_x)
+                & (tri_min[tri_ids, 0] <= seg_max_x)
+                & (tri_max[tri_ids, 2] >= seg_min_z)
+                & (tri_min[tri_ids, 2] <= seg_max_z)
+                & (tri_max[tri_ids, 1] >= seg_min_y)
+                & (tri_min[tri_ids, 1] <= seg_max_y)
+            )
+            cand = tri_ids[sub]
+            if len(cand) == 0:
+                continue
+
+            v0 = tri_v0[cand]
+            e1 = tri_e1[cand]
+            e2 = tri_e2[cand]
+
+            px = dy * e2[:, 2] - dz * e2[:, 1]
+            py = dz * e2[:, 0] - dx * e2[:, 2]
+            pz = dx * e2[:, 1] - dy * e2[:, 0]
+            det = e1[:, 0] * px + e1[:, 1] * py + e1[:, 2] * pz
+            ok = np.abs(det) > 1e-6
+            if not np.any(ok):
+                continue
+
+            inv_det = 1.0 / det[ok]
+            v0k = v0[ok]
+            tx = p0x - v0k[:, 0]
+            ty = p0y - v0k[:, 1]
+            tz = p0z - v0k[:, 2]
+            u = (tx * px[ok] + ty * py[ok] + tz * pz[ok]) * inv_det
+            ok_u = (u >= 0.0) & (u <= 1.0)
+            if not np.any(ok_u):
+                continue
+
+            e1u = e1[ok][ok_u]
+            txu, tyu, tzu = tx[ok_u], ty[ok_u], tz[ok_u]
+            qx = tyu * e1u[:, 2] - tzu * e1u[:, 1]
+            qy = tzu * e1u[:, 0] - txu * e1u[:, 2]
+            qz = txu * e1u[:, 1] - tyu * e1u[:, 0]
+            inv_du = inv_det[ok_u]
+            v = (dx * qx + dy * qy + dz * qz) * inv_du
+            ok_uv = (v >= 0.0) & (u[ok_u] + v <= 1.0)
+            if not np.any(ok_uv):
+                continue
+
+            e2uv = e2[ok][ok_u][ok_uv]
+            t_hit = (e2uv[:, 0] * qx[ok_uv] + e2uv[:, 1] * qy[ok_uv] + e2uv[:, 2] * qz[ok_uv]) * inv_du[ok_uv]
+            if np.any((t_hit > t_min) & (t_hit < t_max)):
+                return False
+
+        return True
 
     def batch_los_visible(
         self,

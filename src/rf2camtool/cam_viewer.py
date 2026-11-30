@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import signal
 import struct
 import subprocess
 import sys
@@ -577,6 +579,7 @@ def render_studio_html(payload: dict) -> str:
       <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
         <span id="srcPill" class="src-pill">loose</span>
         <button class="btn" id="btnChangeTrack">Change Track</button>
+        <button class="btn btn-warn" id="btnStopServer" title="Stop local Python studio server">Stop Server</button>
       </div>
     </div>
     <div class="gb-top">
@@ -2838,6 +2841,17 @@ document.getElementById("btnDownloadOv").addEventListener("click", () => {{
   a.click();
 }});
 
+document.getElementById("btnStopServer").addEventListener("click", async () => {{
+  const btn = document.getElementById("btnStopServer");
+  btn.disabled = true;
+  btn.textContent = "Stopping...";
+  try {{
+    await fetch("/api/shutdown", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}" }});
+  }} catch (_e) {{}}
+  document.getElementById("trackTitle").textContent = "Server Stopped — You can close this tab";
+  document.getElementById("ovCount").textContent = "Server stopped cleanly.";
+}});
+
 // ======================== TRACK PICKER (SEPARATE SCAN & OPEN) ========================
 let detectedTracks = [];
 let selectedTrackPath = "";
@@ -3674,6 +3688,11 @@ class ViewerSession:
             }
 
 
+class _StudioHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def create_viewer_server(
     html_path: Path | None = None,
     geom: rf2_gmt.SpatialTrackGeometry | None = None,
@@ -3820,13 +3839,19 @@ def create_viewer_server(
                     res = active_session.apply(body)
                     self._send_json(res)
                     return
+                if parsed.path == "/api/shutdown":
+                    self._send_json({"ok": True})
+                    t = threading.Timer(0.15, self.server.shutdown)
+                    t.daemon = True
+                    t.start()
+                    return
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _StudioHTTPServer((host, port), Handler)
 
 
 def main() -> int:
@@ -3880,13 +3905,29 @@ def main() -> int:
     print(f"[rf2_cam_viewer] Studio ready ({mode_label}) at {url}", flush=True)
     should_open = (args.open or not args.serve) and not args.no_open
     if should_open:
-        threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+        t_open = threading.Timer(0.35, lambda: webbrowser.open(url))
+        t_open.daemon = True
+        t_open.start()
+
+    def _request_shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_shutdown)
+            except (ValueError, OSError):
+                pass
+
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+        if len(threading.enumerate()) > 1:
+            os._exit(0)
     return 0
 
 

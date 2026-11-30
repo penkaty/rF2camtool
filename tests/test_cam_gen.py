@@ -1193,6 +1193,85 @@ StaticCam=CAM_G2
                 srv.shutdown()
                 srv.server_close()
 
+    def test_tight_front_extra_still_generates_spectator_lap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, layout_dir = _build_synthetic_circuit(root)
+            gmt_dir = track_dir / "Assets" / "GMT"
+            # Place a dense crowd strip just 1.8 m off BOTH sides of the west straight (road_w=3.5 -> edge=-76.5 / -83.5)
+            c_pts = np.array(
+                [[-74.7, 0.0, float(z)] for z in range(10, 130, 2)]
+                + [[-85.3, 0.0, float(z)] for z in range(10, 130, 2)],
+                dtype=np.float32,
+            )
+            c_verts = np.repeat(c_pts, 4, axis=0)
+            c_tris = np.array([[4 * i, 4 * i + 1, 4 * i + 2] for i in range(len(c_pts))], dtype=np.int32)
+            _write_gmt3(gmt_dir / "crowd_tight_01.gmt", c_verts, c_tris)
+            scn_path = layout_dir / "CIRCUIT_A.SCN"
+            scn_path.write_text(
+                scn_path.read_text(encoding="latin-1")
+                + "\nInstance=crowd_tight_01\n{\n  MeshFile=crowd_tight_01.gmt CollTarget=False HATTarget=False\n}\n",
+                encoding="latin-1",
+            )
+            layout = rf2_tracks.select_single_layout(track_dir, layout_filter="CIRCUIT_A", cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            geom = rf2_gmt.build_or_load_track_geometry(
+                layout.scn_path, layout.gmt_dirs, layout.cache_dir / "geom_cache.npz", rebuild=True
+            )
+            village = rf2_cam_gen.detect_village_mask(track, geom)
+            cands = rf2_cam_gen.generate_candidates(
+                track, geom, np.empty((0, 3), dtype=np.float64), village, eye_height=1.80, preset="spectator"
+            )
+            self.assertGreater(len(cands), 0)
+            chain = rf2_cam_gen.solve_lap_coverage(track, cands, target_count=10, village_mask=village)
+            self.assertGreaterEqual(len(chain), 4)
+
+    def test_adaptive_dp_bridge_recovers_long_occluded_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            geom = rf2_gmt.build_or_load_track_geometry(
+                layout.scn_path, layout.gmt_dirs, layout.cache_dir / "geom_cache.npz", rebuild=True
+            )
+            village = rf2_cam_gen.detect_village_mask(track, geom)
+            cands = rf2_cam_gen.generate_candidates(
+                track, geom, np.empty((0, 3), dtype=np.float64), village, eye_height=1.80, preset="spectator"
+            )
+            n = len(track.pts)
+            gap_wps = max(1, int(round(220.0 / track.wp_step_m)))
+            gap_lo = n // 3
+            gap_hi = gap_lo + gap_wps
+            # Drop all candidates whose activation or visibility ends inside [gap_lo .. gap_hi]
+            sparse = [
+                c
+                for c in cands
+                if not any(gap_lo <= ((c.wp_idx + r) % n) <= gap_hi for r in c.valid_act_rels)
+            ]
+            self.assertGreater(len(sparse), 0)
+            chain = rf2_cam_gen.solve_lap_coverage(track, sparse, target_count=8, village_mask=village)
+            self.assertGreaterEqual(len(chain), 4)
+
+    def test_shutdown_endpoint_stops_studio_server(self) -> None:
+        session = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, active_group=2)
+        srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
+        self.assertTrue(srv.daemon_threads)
+        port = srv.server_address[1]
+        th = threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.1), daemon=True)
+        th.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/shutdown", body="{}", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.loads(resp.read()).get("ok"))
+            conn.close()
+            th.join(timeout=2.5)
+            self.assertFalse(th.is_alive(), "Studio server thread did not stop after /api/shutdown")
+        finally:
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

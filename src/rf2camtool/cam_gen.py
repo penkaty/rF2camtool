@@ -643,16 +643,14 @@ def generate_candidates(
                 c_side = 1 if dot_side >= 0.0 else -1
                 road_w = float(track.width[wi, 0] if c_side == 1 else track.width[wi, 1])
                 front_extra = geom.nearest_crowd_or_foliage_edge(p_road, c_side * lat, track.tang[wi], road_w)
-                max_front = min(2.2, max(0.20, (front_extra if front_extra is not None else 2.2) - 1.6))
+                max_front = min(2.2, max(0.20, front_extra if front_extra is not None else 2.2))
                 front_candidates = [0.20, 0.65, 1.25]
-                if max_front >= 0.15:
+                if front_extra is not None and front_extra >= 0.15:
                     front_candidates.insert(0, round(min(max_front, 0.90), 2))
                 chosen_cam = None
                 chosen_gy = float(p_road[1])
                 tgt32 = (p_road + np.array([0.0, 0.80, 0.0])).astype(np.float32)
                 for ex in front_candidates:
-                    if ex > max_front + 0.15 and front_extra is not None and front_extra < 3.5:
-                        continue
                     pxz = p_road + c_side * lat * (road_w + ex)
                     gy_p = geom.sample_ground_y(float(pxz[0]), float(pxz[2]), float(p_road[1]), max_delta=4.0)
                     gy_use = float(p_road[1]) if gy_p is None else float(gy_p)
@@ -695,12 +693,12 @@ def generate_candidates(
             base_w = min(max(coll_w, road_w), road_w + 2.5) if is_tv else road_w
             front_extra = None if is_tv else geom.nearest_crowd_or_foliage_edge(p_road, side * lat, track.tang[wi], road_w)
             side_tiers = list(offsets_tiers)
-            if not is_tv and front_extra is not None and 0.12 <= front_extra - 1.5 <= 2.2:
-                hug_ex = round(max(0.12, front_extra - 1.5), 2)
+            if not is_tv and front_extra is not None and front_extra >= 0.12:
+                hug_ex = round(max(0.12, min(front_extra, 2.2)), 2)
                 side_tiers.insert(0, (hug_ex, eye_height, "bank"))
 
             for extra, cam_h, c_tier in side_tiers:
-                if not is_tv and front_extra is not None and front_extra < 4.5 and extra > front_extra + 0.15:
+                if not is_tv and front_extra is not None and front_extra < 3.5 and (front_extra + 0.35 < extra < 3.8):
                     continue
                 xz = p_road + side * lat * (base_w + extra)
                 gy = geom.sample_ground_y(float(xz[0]), float(xz[2]), float(p_road[1]), max_delta=14.0 if is_tv else 10.0)
@@ -762,7 +760,8 @@ def generate_candidates(
     else:
         max_app_wps = max(8, min(n // 3, int(round(min(280.0, track.total_len * 0.35) / wstep))))
         max_dep_wps = max(6, min(n // 3, int(round(min(250.0, track.total_len * 0.32) / wstep))))
-    vis_step = max(1, int(round(10.0 / wstep)))
+    vis_step = max(1, int(round(20.0 / wstep)))
+    mid_step = max(1, int(round(10.0 / wstep)))
     fine_step = max(1, int(round(5.0 / wstep)))
     act_step = max(1, int(round(10.0 / wstep)))
     act_margin = max(2, int(round(20.0 / wstep)))
@@ -784,7 +783,7 @@ def generate_candidates(
         cp32 = cam_p.astype(np.float32)
         if geom.check_point_inside_building(cp32):
             continue
-        if geom.check_point_in_foliage(cp32, full_canopy=True):
+        if geom.check_point_in_foliage(cp32, full_canopy=(not is_tv)):
             continue
         if not is_tv and geom.check_point_in_crowd(cp32, min_dist=1.8):
             continue
@@ -793,17 +792,23 @@ def generate_candidates(
             if not (geom.is_segment_visible(cp32, car_pts[(wi - 1) % n]) or geom.is_segment_visible(cp32, car_pts[(wi + 1) % n])):
                 continue
 
-        # Strict continuous LOS walk (never skip over occluded gaps).
+        if not is_tv:
+            if geom.count_crowd_hits(cp32, car_pts[wi], radius=1.4) > 0:
+                continue
+            if geom.count_near_foliage_hits(cp32, car_pts[wi], max_dist_m=7.5) > 0:
+                continue
+
+        # Strict continuous LOS walk (coarse 20m steps + 10m/5m boundary refinement, never skipping gaps).
         s_rel = 0
         for step in range(vis_step, max_app_wps + 1, vis_step):
             if geom.is_segment_visible(cp32, car_pts[(wi - step) % n]):
                 s_rel = -step
             else:
                 break
-        if s_rel < 0 and (-s_rel + fine_step) <= max_app_wps and geom.is_segment_visible(cp32, car_pts[(wi + s_rel - fine_step) % n]):
+        if (-s_rel + mid_step) <= max_app_wps and geom.is_segment_visible(cp32, car_pts[(wi + s_rel - mid_step) % n]):
+            s_rel -= mid_step
+        if (-s_rel + fine_step) <= max_app_wps and geom.is_segment_visible(cp32, car_pts[(wi + s_rel - fine_step) % n]):
             s_rel -= fine_step
-        elif s_rel == 0 and geom.is_segment_visible(cp32, car_pts[(wi - fine_step) % n]):
-            s_rel = -fine_step
 
         e_rel = 0
         for step in range(vis_step, max_dep_wps + 1, vis_step):
@@ -811,6 +816,8 @@ def generate_candidates(
                 e_rel = step
             else:
                 break
+        if (e_rel + mid_step) <= max_dep_wps and geom.is_segment_visible(cp32, car_pts[(wi + e_rel + mid_step) % n]):
+            e_rel += mid_step
         if (e_rel + fine_step) <= max_dep_wps and geom.is_segment_visible(cp32, car_pts[(wi + e_rel + fine_step) % n]):
             e_rel += fine_step
 
@@ -865,30 +872,25 @@ def generate_candidates(
             w_cand = (wi + r) % n
             r_min = float(half_ws[w_cand]) + 2.5
             if wp_nonlocal_clear[w_cand] > r_min + 4.2:
-                if r == 0 or geom.is_segment_visible(cp32, car_pts[w_cand]):
-                    valid_acts.append(r)
-                    if r + 1 <= hi_r and not (prefer_static and static_dir == 1):
-                        w_next = (wi + r + 1) % n
-                        rn_min = float(half_ws[w_next]) + 2.5
-                        if wp_nonlocal_clear[w_next] > rn_min + 4.2:
-                            valid_acts.append(r + 1)
+                valid_acts.append(r)
+                if r + 1 <= hi_r and not (prefer_static and static_dir == 1):
+                    w_next = (wi + r + 1) % n
+                    rn_min = float(half_ws[w_next]) + 2.5
+                    if wp_nonlocal_clear[w_next] > rn_min + 4.2:
+                        valid_acts.append(r + 1)
         if not valid_acts and prefer_static and static_dir == 1:
             r_min = float(half_ws[wi]) + 2.5
-            if wp_nonlocal_clear[wi] > r_min + 4.2 and geom.is_segment_visible(cp32, car_pts[wi]):
+            if wp_nonlocal_clear[wi] > r_min + 4.2:
                 valid_acts.append(0)
         if not valid_acts:
             continue
 
+        oblique_crowd_hits = 0
         if not is_tv:
-            crowd_hits = (
-                geom.count_crowd_hits(cp32, car_pts[wi])
-                + geom.count_crowd_hits(cp32, car_pts[(wi + s_rel // 2) % n])
-                + geom.count_crowd_hits(cp32, car_pts[(wi + e_rel // 2) % n])
+            oblique_crowd_hits = (
+                geom.count_crowd_hits(cp32, car_pts[(wi + s_rel // 2) % n], radius=1.4)
+                + geom.count_crowd_hits(cp32, car_pts[(wi + e_rel // 2) % n], radius=1.4)
             )
-            if crowd_hits > 0:
-                continue
-            if geom.count_near_foliage_hits(cp32, car_pts[wi], max_dist_m=9.0) > 0:
-                continue
 
         f_hits = (
             geom.count_foliage_hits(cp32, car_pts[wi])
@@ -954,6 +956,7 @@ def generate_candidates(
         if ref_dist[idx] < 10.0:
             score -= 2.0
         score -= min(f_hits * 1.4, 7.0)
+        score -= min(oblique_crowd_hits * 3.5, 10.5)
 
         candidates.append(
             CandidateCam(
@@ -1002,6 +1005,7 @@ def _solve_linear_dp(
     straight_boost: float = 1.0,
     open_boost: float = 1.0,
     village_mask: np.ndarray | None = None,
+    bridge_max_m: float = 140.0,
 ) -> list[tuple[CandidateCam, int, int, int]] | None:
     """Solve minimum-cost sequential cover around [start_wp .. start_wp + N] with exact handoffs."""
     n = len(track.pts)
@@ -1013,7 +1017,7 @@ def _solve_linear_dp(
     has_boost = (straight_boost > 1.05) or (open_boost > 1.05)
     max_cap_m = min(680.0, max(320.0, avg_seg_m * 3.0)) if has_boost else min(500.0, max(240.0, avg_seg_m * 2.5))
     max_seg_wps = max(min_seg_base + 4, int(round(max_cap_m / wstep)))
-    bridge_max = max(4, int(round(140.0 / wstep)))
+    bridge_max = max(4, int(round(bridge_max_m / wstep)))
     wrap_shift_lim = min(n - 1, max(12, int(round(250.0 / wstep))))
     is_straight = _compute_straight_mask(track) if straight_boost > 1.05 else None
     if open_boost > 1.05:
@@ -1171,23 +1175,30 @@ def solve_lap_coverage(
                 break
 
     chosen_start = best_start
+    chosen_bridge_m = 140.0
     best_chain: list[tuple[CandidateCam, int, int, int]] | None = None
     best_diff = 10**9
-    for s_wp in start_candidates[:6]:
-        probe = _solve_linear_dp(
-            track,
-            candidates,
-            s_wp,
-            5.0,
-            target_count=target_count,
-            straight_boost=straight_boost,
-            open_boost=open_boost,
-            village_mask=village_mask,
-        )
-        if probe is not None:
-            chosen_start = s_wp
-            best_chain = probe
-            best_diff = abs(len(probe) - target_count)
+    bridge_tiers = (140.0, 350.0, 800.0, max(1600.0, track.total_len * 0.25))
+    for b_m in bridge_tiers:
+        for s_wp in start_candidates[:6]:
+            probe = _solve_linear_dp(
+                track,
+                candidates,
+                s_wp,
+                5.0,
+                target_count=target_count,
+                straight_boost=straight_boost,
+                open_boost=open_boost,
+                village_mask=village_mask,
+                bridge_max_m=b_m,
+            )
+            if probe is not None:
+                chosen_start = s_wp
+                chosen_bridge_m = b_m
+                best_chain = probe
+                best_diff = abs(len(probe) - target_count)
+                break
+        if best_chain is not None:
             break
 
     lo_p, hi_p = -20.0, 80.0
@@ -1204,6 +1215,7 @@ def solve_lap_coverage(
             straight_boost=straight_boost,
             open_boost=open_boost,
             village_mask=village_mask,
+            bridge_max_m=chosen_bridge_m,
         )
         if chain is None:
             hi_p = mid
@@ -2228,7 +2240,7 @@ def generate_preset_group(
     else:
         cand_family = "tv" if pkey in ("tv", "tv_helicam") else "spectator"
         cache_file = (
-            cand_cache_dir / f"cands_v3_{cand_family}_{int(round(eff_eye * 10))}.json"
+            cand_cache_dir / f"cands_v4_{cand_family}_{int(round(eff_eye * 10))}.json"
             if cand_cache_dir is not None
             else None
         )
@@ -2521,7 +2533,7 @@ def regenerate_selected_sectors(
     if pkey != "helicam":
         cand_family = "tv" if pkey in ("tv", "tv_helicam") else "spectator"
         cache_file = (
-            cand_cache_dir / f"cands_v3_{cand_family}_{int(round(eff_eye * 10))}.json"
+            cand_cache_dir / f"cands_v4_{cand_family}_{int(round(eff_eye * 10))}.json"
             if cand_cache_dir is not None
             else None
         )
