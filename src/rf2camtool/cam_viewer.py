@@ -300,15 +300,32 @@ def extract_local_gmt_mesh(
 
 def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
     """Convert PlacedCam objects or dicts into compact JSON-ready studio camera records."""
+    from rf2camtool import cam_gen
+
     records: list[dict] = []
     for idx, raw in enumerate(placed):
         c = asdict(raw) if hasattr(raw, "__dataclass_fields__") else dict(raw)
         pos = _to_json_safe(c["pos"])
-        act = _to_json_safe(c["act_pos"])
         aim = _to_json_safe(c["aim"])
         anchors = _to_json_safe(c.get("flightpath_anchors") or [])
         ctrl_pts = _to_json_safe(c.get("control_points") or [])
-        act_wp = int(c["act_wp"]) % len(track.pts)
+        raw_points = c.get("activation_points") or [
+            {"pos": c["act_pos"], "radius": c["act_radius"], "wp_idx": c["act_wp"]}
+        ]
+        activation_points = []
+        for point in raw_points:
+            point_data = asdict(point) if hasattr(point, "__dataclass_fields__") else point
+            point_pos = _to_json_safe(point_data.get("pos", point_data.get("act", c["act_pos"])))
+            point_wp = int(point_data.get("wp_idx", point_data.get("act_wp", c["act_wp"]))) % len(track.pts)
+            activation_points.append(
+                {
+                    "act": [round(float(point_pos[0]), 3), round(float(point_pos[1]), 3), round(float(point_pos[2]), 3)],
+                    "rad": round(float(point_data.get("radius", point_data.get("rad", c["act_radius"]))), 2),
+                    "act_wp": point_wp,
+                }
+            )
+        act = activation_points[0]["act"]
+        act_wp = activation_points[0]["act_wp"]
         records.append(
             {
                 "idx": idx,
@@ -319,10 +336,11 @@ def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
                 "pos": [round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3)],
                 "aim": [round(float(aim[0]), 3), round(float(aim[1]), 3), round(float(aim[2]), 3)],
                 "act": [round(float(act[0]), 3), round(float(act[1]), 3), round(float(act[2]), 3)],
-                "rad": round(float(c["act_radius"]), 2),
+                "rad": activation_points[0]["rad"],
                 "act_wp": act_wp,
                 "seg_s": int(c["seg_start_wp"]),
                 "seg_e": int(c["seg_end_wp"]),
+                "activation_points": activation_points,
                 "km": round(float(track.s[act_wp]) / 1000.0, 3),
                 "fov": round(float(c["fov_max"]), 1),
                 "fov_min": round(float(c.get("fov_min", c["fov_max"])), 1),
@@ -343,6 +361,19 @@ def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
                 "ctrl_pts": [[round(float(v), 3) for v in pt] for pt in ctrl_pts],
             }
         )
+    point_anchors = [
+        (cam_idx, point_idx, point["act_wp"])
+        for cam_idx, cam in enumerate(records)
+        for point_idx, point in enumerate(cam["activation_points"])
+    ]
+    segments = cam_gen.activation_segments_for_anchors(track, point_anchors)
+    for cam_idx, cam in enumerate(records):
+        for point_idx, point in enumerate(cam["activation_points"]):
+            point["seg_s"], point["seg_e"], point["span_m"] = segments[(cam_idx, point_idx)]
+        if cam["activation_points"]:
+            cam["seg_s"] = cam["activation_points"][0]["seg_s"]
+            cam["seg_e"] = cam["activation_points"][0]["seg_e"]
+            cam["vis_m"] = cam["activation_points"][0]["span_m"]
     return records
 
 
@@ -419,6 +450,7 @@ def write_html_review(
         "slug": track_slug,
         "source_kind": source_kind,
         "track_len_m": round(float(track.total_len), 1),
+        "track_len_exact_m": float(track.total_len),
         "wp_step_m": round(float(getattr(track, "wp_step_m", 5.0)), 3),
         "n_wp": len(track.pts),
         "step": step,
@@ -427,6 +459,8 @@ def write_html_review(
         "out_cam_path": out_cam_path,
         "gen_params": gp,
         "track_xyz": np.round(pts_sub, 2).tolist(),
+        "track_wp_xyz": np.round(track.pts, 2).tolist(),
+        "track_s": np.round(track.s, 3).tolist(),
         "track_hp": hp_sub.astype(int).tolist(),
         "g1_xz": np.round(g1_positions[:, [0, 2]], 1).tolist() if len(g1_positions) else [],
         "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
@@ -684,7 +718,11 @@ def render_studio_html(payload: dict) -> str:
       <div class="field"><label>Type</label>
         <select id="ovType"><option value="TrackingCam">TrackingCam</option><option value="StaticCam">StaticCam</option></select>
       </div>
+      <div class="field"><label>Activation point</label><select id="ovActPoint"></select></div>
+    </div>
+    <div class="row2">
       <div class="field"><label>Act WP</label><input type="number" step="1" id="ovActWp" /></div>
+      <div class="field"><label>Activation radius (m)</label><input type="number" step="0.5" min="0.1" id="ovActRadius" /></div>
     </div>
     <div class="row2">
       <div class="field"><label>Motion Flags</label>
@@ -954,6 +992,7 @@ let selectedIdx = 0;
 let selectedIdxs = new Set([0]);
 let lastPivotIdx = 0;
 let selectedAnchorIdx = -1;
+let selectedActivationPointIdx = 0;
 let drawMode = false;
 let lastMeshEye = null;
 let meshFetchTimer = null;
@@ -1084,13 +1123,105 @@ function s2w(sx, sy) {{
 }}
 
 function nearestWp(wx, wz) {{
+  const points = DATA.track_wp_xyz || DATA.track_xyz;
+  const step = points === DATA.track_wp_xyz ? 1 : STEP;
   let bestSub = 0, bestD2 = 1e18;
-  for (let i = 0; i < DATA.track_xyz.length; i++) {{
-    const p = DATA.track_xyz[i];
+  for (let i = 0; i < points.length; i++) {{
+    const p = points[i];
     const d2 = (p[0] - wx)**2 + (p[2] - wz)**2;
     if (d2 < bestD2) {{ bestD2 = d2; bestSub = i; }}
   }}
-  return (bestSub * STEP) % N_WP;
+  return (bestSub * step) % N_WP;
+}}
+
+function getActivationPoints(c) {{
+  if (!Array.isArray(c.activation_points) || !c.activation_points.length) {{
+    const act = c.act || wpPoint(c.act_wp || 0);
+    c.activation_points = [{{
+      act: [...act], rad: c.rad, act_wp: c.act_wp || 0, seg_s: c.seg_s, seg_e: c.seg_e
+    }}];
+  }}
+  return c.activation_points;
+}}
+
+function syncPrimaryActivationPoint(c) {{
+  const first = getActivationPoints(c)[0];
+  c.act = [...first.act];
+  c.rad = first.rad;
+  c.act_wp = first.act_wp;
+  c.seg_s = first.seg_s ?? first.act_wp;
+  c.seg_e = first.seg_e ?? first.act_wp;
+}}
+
+function updateActivationSegments() {{
+  if (!DATA.track_s || !DATA.track_s.length) return;
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m;
+  const anchors = cams.flatMap(c => getActivationPoints(c).map((point, pointIdx) => ({{
+    c, point, pointIdx, s: DATA.track_s[Math.round(point.act_wp) % N_WP]
+  }}))).sort((a, b) => a.s - b.s || a.c.idx - b.c.idx || a.pointIdx - b.pointIdx);
+  if (!anchors.length) return;
+  if (anchors.length === 1) {{
+    anchors[0].point.seg_s = 0;
+    anchors[0].point.seg_e = N_WP - 1;
+    anchors[0].point.span_m = totalLen;
+  }} else {{
+    for (let i = 0; i < anchors.length; i++) {{
+      const current = anchors[i];
+      const prev = anchors[(i - 1 + anchors.length) % anchors.length];
+      const next = anchors[(i + 1) % anchors.length];
+      const prevGap = (current.s - prev.s + totalLen) % totalLen;
+      const nextGap = (next.s - current.s + totalLen) % totalLen;
+      const startS = (current.s - prevGap * 0.5 + totalLen) % totalLen;
+      const endS = (current.s + nextGap * 0.5) % totalLen;
+      current.point.seg_s = nearestWpAtS(startS);
+      current.point.seg_e = nearestWpAtS(endS);
+      current.point.span_m = (prevGap + nextGap) * 0.5;
+    }}
+  }}
+  for (const c of cams) {{
+    const first = getActivationPoints(c)[0];
+    c.act = [...first.act];
+    c.rad = first.rad;
+    c.act_wp = first.act_wp;
+    c.seg_s = first.seg_s ?? first.act_wp;
+    c.seg_e = first.seg_e ?? first.act_wp;
+    c.vis_m = first.span_m ?? c.vis_m;
+    c.km = Number((DATA.track_s[Math.round(first.act_wp) % N_WP] / 1000).toFixed(3));
+  }}
+}}
+
+function nearestWpAtS(targetS) {{
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m;
+  const target = ((targetS % totalLen) + totalLen) % totalLen;
+  let lo = 0, hi = DATA.track_s.length;
+  while (lo < hi) {{
+    const mid = (lo + hi) >> 1;
+    if (DATA.track_s[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }}
+  let bestWp = 0, bestDistance = Infinity;
+  for (const i of [Math.max(0, lo - 1), Math.min(DATA.track_s.length - 1, lo)]) {{
+    const direct = Math.abs(DATA.track_s[i] - target);
+    const distance = Math.min(direct, totalLen - direct);
+    if (distance < bestDistance) {{ bestDistance = distance; bestWp = i; }}
+  }}
+  return bestWp;
+}}
+
+function updateActivationPointInspector(c) {{
+  const points = getActivationPoints(c);
+  selectedActivationPointIdx = Math.max(0, Math.min(points.length - 1, selectedActivationPointIdx));
+  const select = document.getElementById("ovActPoint");
+  select.innerHTML = points.map((_p, i) => `<option value="${{i}}">Point ${{i + 1}}</option>`).join("");
+  select.value = String(selectedActivationPointIdx);
+  const point = points[selectedActivationPointIdx];
+  document.getElementById("ovActWp").value = point.act_wp;
+  document.getElementById("ovActRadius").value = Number(point.rad).toFixed(2);
+}}
+
+function moveActivationPoint(point, wx, wz) {{
+  point.act_wp = Math.round(nearestWp(wx, wz));
+  point.act = wpPoint(point.act_wp);
 }}
 
 function resize() {{
@@ -1175,15 +1306,17 @@ function draw() {{
   const showAct = document.getElementById("chkAct").checked;
   for (const c of cams) {{
     const [cx, cz] = w2s(c.pos[0], c.pos[2]);
-    const [ax, az] = w2s(c.act[0], c.act[2]);
+    const points = getActivationPoints(c);
     const isSel = c.idx === selectedIdx;
     const isMulti = selectedIdxs.has(c.idx);
     const isDel = Boolean(overrides[c.name]?.delete);
     const hasPath = (c.ctrl_pts && c.ctrl_pts.length >= 2);
-    if (!isSel && !isMulti && !hasPath && cx < -80 && ax < -80) continue;
-    if (!isSel && !isMulti && !hasPath && cx > w+80 && ax > w+80) continue;
-    if (!isSel && !isMulti && !hasPath && cz < -80 && az < -80) continue;
-    if (!isSel && !isMulti && !hasPath && cz > h+80 && az > h+80) continue;
+    const pointScreens = points.map(point => w2s(point.act[0], point.act[2]));
+    const allOffscreen = pointScreens.every(([px, pz]) => px < -80 || px > w+80 || pz < -80 || pz > h+80);
+    if (!isSel && !isMulti && !hasPath && cx < -80 && allOffscreen) continue;
+    if (!isSel && !isMulti && !hasPath && cx > w+80 && allOffscreen) continue;
+    if (!isSel && !isMulti && !hasPath && cz < -80 && allOffscreen) continue;
+    if (!isSel && !isMulti && !hasPath && cz > h+80 && allOffscreen) continue;
 
     // Flightpath spline + anchors
     if (hasPath) {{
@@ -1214,11 +1347,18 @@ function draw() {{
     }}
 
     if (showAct && (view.scale > 0.25 || isSel || isMulti)) {{
-      ctx.strokeStyle = isSel ? "#58a6ff" : (isMulti ? "#d29922" : "rgba(88,166,255,0.28)");
-      ctx.lineWidth = (isSel || isMulti) ? 2 : 1;
-      ctx.beginPath(); ctx.arc(ax, az, Math.max(2, c.rad * view.scale), 0, Math.PI*2); ctx.stroke();
-      ctx.strokeStyle = isSel ? "rgba(255,255,255,0.8)" : (isMulti ? "rgba(210,153,34,0.6)" : "rgba(139,148,158,0.22)");
-      ctx.beginPath(); ctx.moveTo(cx, cz); ctx.lineTo(ax, az); ctx.stroke();
+      for (let pointIdx = 0; pointIdx < points.length; pointIdx++) {{
+        const point = points[pointIdx];
+        const [ax, az] = w2s(point.act[0], point.act[2]);
+        const isPointSelected = isSel && pointIdx === selectedActivationPointIdx;
+        ctx.strokeStyle = isPointSelected ? "#58a6ff" : (isMulti ? "rgba(210,153,34,0.7)" : "rgba(88,166,255,0.28)");
+        ctx.lineWidth = isPointSelected || isMulti ? 2 : 1;
+        ctx.beginPath(); ctx.arc(ax, az, Math.max(2, point.rad * view.scale), 0, Math.PI*2); ctx.stroke();
+        ctx.fillStyle = isPointSelected ? "#ffffff" : (isMulti ? "#d29922" : "rgba(139,148,158,0.7)");
+        ctx.beginPath(); ctx.arc(ax, az, isPointSelected ? 4.5 : 3, 0, Math.PI*2); ctx.fill();
+        ctx.strokeStyle = isPointSelected ? "rgba(255,255,255,0.8)" : "rgba(139,148,158,0.22)";
+        ctx.beginPath(); ctx.moveTo(cx, cz); ctx.lineTo(ax, az); ctx.stroke();
+      }}
     }}
 
     const baseCol = isDel ? "rgba(248,81,73,0.45)" : (isSel ? "#ffffff" : (c.tier === "helicam" ? "#2dd4bf" : (hasPath ? "#388bfd" : (c.type === "StaticCam" ? "#a371f7" : (c.tier === "crowd" ? "#3fb950" : "#58a6ff")))));
@@ -1240,7 +1380,7 @@ function draw() {{
 }}
 
 // Map Pan, Zoom, Click-to-Select & Flightpath Drawing
-let draggingMap = false, dragAnchorIdx = -1, dragX = 0, dragY = 0, movedMap = false;
+let draggingMap = false, dragAnchorIdx = -1, dragActivation = null, dragX = 0, dragY = 0, movedMap = false;
 
 async function fetchGroundY(wx, wz, refY) {{
   if (location.protocol !== "file:") {{
@@ -1312,6 +1452,29 @@ canvas.addEventListener("mousedown", e => {{
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const c = cams[selectedIdx];
   dragAnchorIdx = -1;
+  dragActivation = null;
+  if (!drawMode && c) {{
+    const points = getActivationPoints(c);
+    for (let i = 0; i < points.length; i++) {{
+      const point = points[i];
+      const [px, pz] = w2s(point.act[0], point.act[2]);
+      const distance = Math.hypot(px - sx, pz - sy);
+      const radiusPx = point.rad * view.scale;
+      if (distance < 9) {{
+        selectedActivationPointIdx = i;
+        dragActivation = {{ index: i, mode: "position" }};
+      }} else if (distance > 10 && Math.abs(distance - radiusPx) < 9) {{
+        selectedActivationPointIdx = i;
+        dragActivation = {{ index: i, mode: "radius" }};
+      }}
+      if (dragActivation) {{
+        updateActivationPointInspector(c);
+        draw();
+        renderPeek();
+        return;
+      }}
+    }}
+  }}
   if (drawMode && c && c.anchors?.length) {{
     for (let i = 0; i < c.anchors.length; i++) {{
       const [ax, az] = w2s(c.anchors[i][0], c.anchors[i][2]);
@@ -1345,6 +1508,17 @@ canvas.addEventListener("mousedown", e => {{
 }});
 
 window.addEventListener("mouseup", async e => {{
+  if (dragActivation) {{
+    const c = cams[selectedIdx];
+    if (c) {{
+      queueOverride(c);
+      renderList();
+      document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
+    }}
+    dragActivation = null;
+    draggingMap = false;
+    return;
+  }}
   if (dragAnchorIdx >= 0) {{
     const c = cams[selectedIdx];
     const pt = c.anchors[dragAnchorIdx];
@@ -1381,6 +1555,26 @@ window.addEventListener("mouseup", async e => {{
 }});
 
 window.addEventListener("mousemove", e => {{
+  if (dragActivation && cams[selectedIdx]) {{
+    const rect = canvas.getBoundingClientRect();
+    const [wx, wz] = s2w(e.clientX - rect.left, e.clientY - rect.top);
+    const c = cams[selectedIdx];
+    const point = getActivationPoints(c)[dragActivation.index];
+    if (dragActivation.mode === "position") {{
+      moveActivationPoint(point, wx, wz);
+      syncPrimaryActivationPoint(c);
+      updateActivationPointInspector(c);
+      queueOverride(c);
+    }} else {{
+      point.rad = Math.max(0.1, Number((Math.hypot(wx - point.act[0], wz - point.act[2])).toFixed(2)));
+      syncPrimaryActivationPoint(c);
+      updateActivationPointInspector(c);
+      queueOverride(c);
+    }}
+    draw();
+    renderPeek();
+    return;
+  }}
   if (dragAnchorIdx >= 0 && cams[selectedIdx]) {{
     const rect = canvas.getBoundingClientRect();
     const [wx, wz] = s2w(e.clientX - rect.left, e.clientY - rect.top);
@@ -1477,6 +1671,14 @@ function mat4LookAt(eye, tgt) {{
 }}
 
 function wpPoint(wpFloat) {{
+  if (DATA.track_wp_xyz && DATA.track_wp_xyz.length) {{
+    const subF = ((wpFloat % N_WP) + N_WP) % N_WP;
+    const i0 = Math.floor(subF) % N_WP;
+    const i1 = (i0 + 1) % N_WP;
+    const t = subF - Math.floor(subF);
+    const p0 = DATA.track_wp_xyz[i0], p1 = DATA.track_wp_xyz[i1];
+    return [p0[0]+(p1[0]-p0[0])*t, p0[1]+(p1[1]-p0[1])*t, p0[2]+(p1[2]-p0[2])*t];
+  }}
   const nSub = DATA.track_xyz.length;
   if (!nSub) return [0, 0, 0];
   const subF = ((wpFloat % N_WP) + N_WP) % N_WP / STEP;
@@ -1521,7 +1723,8 @@ function buildRoadAndCarMesh(c, carWp) {{
   if (!DATA.track_xyz || !DATA.track_xyz.length) return new Float32Array(0);
   const wstep = DATA.wp_step_m || 5.0;
   const halfSub = Math.floor(260 / (wstep * STEP));
-  const midWp = c.act_wp;
+  const activationPoint = getActivationPoints(c)[selectedActivationPointIdx] || getActivationPoints(c)[0];
+  const midWp = activationPoint.act_wp;
   const baseSub = Math.floor(midWp / STEP);
   const nSub = DATA.track_xyz.length;
 
@@ -1558,11 +1761,10 @@ function buildRoadAndCarMesh(c, carWp) {{
   pushQuad(out, c100, c110, c111, c101, [0.98, 0.85, 0.35]);
   pushQuad(out, c010, c000, c001, c011, [0.55, 0.08, 0.08]);
 
-  const parsedActWp = parseInt(document.getElementById("ovActWp").value, 10);
-  const ap = wpPoint(Number.isNaN(parsedActWp) ? c.act_wp : parsedActWp);
+  const ap = activationPoint.act;
   for (let a = 0; a < 16; a++) {{
     const t0 = (a/16)*Math.PI*2, t1 = ((a+1)/16)*Math.PI*2;
-    const r0 = Math.max(0.5, c.rad - 0.3), r1 = Math.max(0.8, c.rad);
+    const r0 = Math.max(0.5, activationPoint.rad - 0.3), r1 = Math.max(0.8, activationPoint.rad);
     pushQuad(
       out,
       [ap[0]+Math.cos(t0)*r0, ap[1]+0.15, ap[2]+Math.sin(t0)*r0],
@@ -1990,7 +2192,8 @@ function updateOvCountLabel() {{
 
 function queueOverride(c) {{
   if (!c) return;
-  const parsedActWp = parseInt(document.getElementById("ovActWp").value, 10);
+  updateActivationSegments();
+  syncPrimaryActivationPoint(c);
   const motionFlags = parseInt(document.getElementById("ovFlags").value, 10) || 0;
   const autoZoomBit = document.getElementById("ovAutoZoom").checked ? 1 : 0;
   const chaseBit = document.getElementById("ovChasePath").checked ? 2 : 0;
@@ -2013,7 +2216,10 @@ function queueOverride(c) {{
     type: c.type,
     flags1: flags1Val,
     groups_mask: c.groups_mask || (1 << (ACTIVE_GROUP - 1)),
-    act_wp: Number.isNaN(parsedActWp) ? c.act_wp : parsedActWp,
+    act_wp: c.act_wp,
+    activation_points: getActivationPoints(c).map(point => ({{
+      act: [...point.act], rad: point.rad, act_wp: point.act_wp
+    }})),
     aim: c.aim,
     movement_rate: parseFloat(document.getElementById("ovMovRate").value) || 0,
     flightpath_anchors: c.anchors || [],
@@ -2154,6 +2360,7 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   }}
 
   selectedIdx = idx;
+  selectedActivationPointIdx = 0;
   if (!preserveMulti) {{
     selectedIdxs = new Set([idx]);
     lastPivotIdx = idx;
@@ -2197,7 +2404,7 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   document.getElementById("ovAutoZoom").checked = Boolean(f1 & 1);
   document.getElementById("ovChasePath").checked = Boolean(f1 & 2);
   updateMovRateLabel();
-  document.getElementById("ovActWp").value = ov.act_wp ?? c.act_wp;
+  updateActivationPointInspector(c);
   document.getElementById("ovMovRate").value = ov.movement_rate ?? c.mov_rate ?? 0;
 
   const mask = ov.groups_mask ?? c.groups_mask ?? (1 << (ACTIVE_GROUP - 1));
@@ -2781,7 +2988,7 @@ document.getElementById("btnWide3d").addEventListener("click", () => {{
 }});
 document.getElementById("btnFullscreen").addEventListener("click", toggleFullscreen);
 document.getElementById("btnExitFs").addEventListener("click", () => document.exitFullscreen());
-["carScrub","ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovType","ovFlags","ovActWp","ovMovRate"].forEach(id =>
+["carScrub","ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovType","ovFlags","ovMovRate"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => {{
     const c = cams[selectedIdx];
     if (c && id === "ovMovRate") c.mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
@@ -2790,6 +2997,41 @@ document.getElementById("btnExitFs").addEventListener("click", () => document.ex
     renderPeek();
   }})
 );
+document.getElementById("ovActPoint").addEventListener("change", e => {{
+  selectedActivationPointIdx = parseInt(e.target.value, 10) || 0;
+  const c = cams[selectedIdx];
+  if (c) {{
+    updateActivationPointInspector(c);
+    draw();
+    renderPeek();
+  }}
+}});
+document.getElementById("ovActWp").addEventListener("input", e => {{
+  const c = cams[selectedIdx];
+  if (!e.target.value.trim()) return;
+  const value = Number(e.target.value);
+  if (!c || !Number.isFinite(value)) return;
+  const point = getActivationPoints(c)[selectedActivationPointIdx];
+  point.act_wp = ((Math.round(value) % N_WP) + N_WP) % N_WP;
+  point.act = wpPoint(point.act_wp);
+  updateActivationSegments();
+  syncPrimaryActivationPoint(c);
+  queueOverride(c);
+  renderList();
+  document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
+  draw();
+  renderPeek();
+}});
+document.getElementById("ovActRadius").addEventListener("input", e => {{
+  const c = cams[selectedIdx];
+  const value = Number(e.target.value);
+  if (!c || !Number.isFinite(value) || value <= 0) return;
+  getActivationPoints(c)[selectedActivationPointIdx].rad = value;
+  syncPrimaryActivationPoint(c);
+  queueOverride(c);
+  draw();
+  renderPeek();
+}});
 document.getElementById("ovAutoZoom").addEventListener("change", () => {{
   manualWheelFov = false;
   if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
@@ -3301,6 +3543,7 @@ class ViewerSession:
                 "slug": self.layout.slug if self.layout else "track",
                 "source_kind": self.layout.source_kind if self.layout else "loose",
                 "track_len_m": round(float(self.track.total_len), 1),
+                "track_len_exact_m": float(self.track.total_len),
                 "wp_step_m": round(float(getattr(self.track, "wp_step_m", 5.0)), 3),
                 "n_wp": len(self.track.pts),
                 "step": step,
@@ -3309,6 +3552,8 @@ class ViewerSession:
                 "out_cam_path": str(self.out_cam_path) if self.out_cam_path else "",
                 "gen_params": self.gen_params,
                 "track_xyz": np.round(pts_sub, 2).tolist(),
+                "track_wp_xyz": np.round(self.track.pts, 2).tolist(),
+                "track_s": np.round(self.track.s, 3).tolist(),
                 "track_hp": hp_sub.astype(int).tolist(),
                 "g1_xz": np.round(self.g1_positions[:, [0, 2]], 1).tolist() if len(self.g1_positions) else [],
                 "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
@@ -3470,8 +3715,19 @@ class ViewerSession:
             dz = float(ov.get("dz", 0.0))
             pos = base_pos + np.array([dx, dy, dz], dtype=np.float64)
 
-        awp = int(ov.get("act_wp") if "act_wp" in ov else r.get("act_wp", 0)) % n
-        act_p = self.track.pts[awp].copy()
+        raw_points = ov.get("activation_points")
+        activation_points = cam_gen.parse_activation_points(raw_points, self.track) if raw_points else []
+        if not activation_points and r.get("activation_points"):
+            activation_points = cam_gen.parse_activation_points(r["activation_points"], self.track)
+        if activation_points and "act_wp" in ov and not raw_points:
+            activation_points[0].wp_idx = int(ov["act_wp"]) % n
+            activation_points[0].pos = self.track.pts[activation_points[0].wp_idx].copy()
+        if activation_points:
+            awp = activation_points[0].wp_idx
+            act_p = activation_points[0].pos.copy()
+        else:
+            awp = int(ov.get("act_wp") if "act_wp" in ov else r.get("act_wp", 0)) % n
+            act_p = self.track.pts[awp].copy()
         aim = np.asarray(ov.get("aim") or r.get("aim") or (act_p + np.array([0.0, 0.85, 0.0])), dtype=np.float64)
         ctype = str(ov.get("type") or r.get("type") or "TrackingCam")
         fov = float(ov.get("fov") if "fov" in ov else r.get("fov", 34.0))
@@ -3483,7 +3739,7 @@ class ViewerSession:
 
         r_min = float(min(max(self.track.width[awp, 2], self.track.width[awp, 3]), max(self.track.width[awp, 0], self.track.width[awp, 1]) + 2.5)) + 2.5
         d_other = cam_gen.compute_nonlocal_clearance(act_p, awp, self.track, local_arc_guard=35.0)
-        r_safe = max(r_min, min(14.0, d_other - 4.0))
+        r_safe = activation_points[0].radius if activation_points else max(r_min, min(14.0, d_other - 4.0))
 
         return cam_gen.PlacedCam(
             name=name,
@@ -3515,6 +3771,7 @@ class ViewerSession:
             control_points=ctrl_pts,
             min_fov=min_fov,
             max_zoom_factor=max_zoom,
+            activation_points=activation_points,
         )
 
     def regenerate(self, params: dict) -> dict:
@@ -3650,6 +3907,7 @@ class ViewerSession:
                 if ov.get("delete"):
                     continue
                 placed_list.append(self._record_to_placed(r, group, ov))
+            cam_gen.update_activation_segments(self.track, placed_list)
 
             src_cam = self.out_cam_path if self.out_cam_path.exists() else (self.layout.cam_path if self.layout else None)
             if self.layout and self.layout.source_kind == "mas":

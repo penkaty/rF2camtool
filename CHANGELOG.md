@@ -2,6 +2,14 @@
 
 All notable changes to `rF2camtool` are documented in this file. The project remains 100% track-agnostic and operates across both loose ModDev track folders and `.MAS`-packed Installed locations.
 
+## [Unreleased]
+
+### Changed
+- **Nearest-Activation-Point Handoffs:** Generated camera segments now switch at route-distance midpoints between adjacent activation points. Existing `.CAM` files retain repeated activation pairs, and the audit reports oversized activation-radius warnings without overriding manually chosen values.
+
+### Added
+- **Activation-Point Studio Editing:** Select and edit each activation point's AIW waypoint and radius in the Inspector, drag points to snap to AIW waypoints on the 2D map, and resize their radii by dragging the displayed rings.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

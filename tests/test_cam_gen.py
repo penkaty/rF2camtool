@@ -283,6 +283,87 @@ StaticCam=CAM_G2
             self.assertIn("ControlPoint=(-10.0, -3.5, 30.0)", blocks[0][2])
             self.assertEqual(blocks[1][1], "CAM_G2")
 
+    def test_repeated_activation_points_round_trip_with_midpoint_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, layout_dir = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            point_wps = [3, len(track.pts) // 3, 2 * len(track.pts) // 3]
+            radii = [18.0, 80.0, 16.0]
+
+            def rf2_vector(values: np.ndarray) -> str:
+                return ", ".join(f"{-float(value):.6f}" for value in values)
+
+            cam_blocks = []
+            for name, wps, point_radii in (
+                ("CAM_REPEAT", point_wps[:2], radii[:2]),
+                ("CAM_NEXT", point_wps[2:], radii[2:]),
+            ):
+                activation_lines = "".join(
+                    f"  ActivationLocation=({rf2_vector(track.pts[wp])})\n"
+                    f"  ActivationRadius=({radius:.2f})\n"
+                    for wp, radius in zip(wps, point_radii)
+                )
+                cam_blocks.append(
+                    f"""TrackingCam={name}
+{{
+  Fov=(36.0, 30.0)
+  Flags1=(0)
+  Position=({rf2_vector(track.pts[wps[0]] + np.array([10.0, 5.0, 10.0]))})
+  Orientation=(0.0, 0.0, 0.0)
+{activation_lines}  Groups=2
+  TrackingRate=(18.0)
+  MovementRate=(0.0)
+}}
+"""
+                )
+            source = layout_dir / "activation_pairs.cam"
+            source.write_text("".join(cam_blocks), encoding="latin-1")
+
+            parsed = rf2_cam_gen.parse_cam_group_to_placed(source, track, 2)
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual([len(cam.activation_points) for cam in parsed], [2, 1])
+            self.assertEqual([point.radius for point in parsed[0].activation_points], radii[:2])
+            records = rf2_cam_viewer.serialize_placed_cams([vars(cam) for cam in parsed], track)
+            repeated_record = next(record for record in records if record["name"] == "CAM_REPEAT")
+            self.assertEqual([point["rad"] for point in repeated_record["activation_points"]], radii[:2])
+            session = rf2_cam_viewer.ViewerSession(track=track, initial_cams=records, active_group=2)
+            rebuilt = session._record_to_placed(repeated_record, 2)
+            self.assertEqual([point.radius for point in rebuilt.activation_points], radii[:2])
+            legacy_edit = session._record_to_placed(
+                repeated_record, 2, {"act_wp": (point_wps[0] + 1) % len(track.pts)}
+            )
+            self.assertEqual(legacy_edit.activation_points[0].wp_idx, (point_wps[0] + 1) % len(track.pts))
+            self.assertEqual(legacy_edit.activation_points[1].wp_idx, point_wps[1])
+
+            output = root / "roundtrip.cam"
+            rf2_cam_gen.write_cam_file(source, output, parsed, target_group=2)
+            reloaded = rf2_cam_gen.parse_cam_group_to_placed(output, track, 2)
+            repeated = next(cam for cam in reloaded if cam.name == "CAM_REPEAT")
+            self.assertEqual(len(repeated.activation_points), 2)
+            self.assertEqual([point.radius for point in repeated.activation_points], radii[:2])
+
+            anchors = sorted(point_wps)
+            current_s = float(track.s[anchors[0]])
+            previous_s = float(track.s[anchors[-1]])
+            next_s = float(track.s[anchors[1]])
+            previous_gap = (current_s - previous_s) % track.total_len
+            next_gap = (next_s - current_s) % track.total_len
+
+            def nearest_s(target_s: float) -> int:
+                delta = np.abs(track.s - (target_s % track.total_len))
+                return int(np.argmin(np.minimum(delta, track.total_len - delta)))
+
+            expected_start = nearest_s(current_s - previous_gap * 0.5)
+            expected_end = nearest_s(current_s + next_gap * 0.5)
+            self.assertEqual(repeated.seg_start_wp, expected_start)
+            self.assertEqual(repeated.seg_end_wp, expected_end)
+            self.assertNotEqual(repeated.seg_start_wp, repeated.act_wp)
+
+            audit = rf2_cam_gen.audit_cam_group(output, track, 2)
+            self.assertGreater(audit["activation_radius_warning_count"], 0)
+
     def test_gmt3_decoder_billboard_trees_and_generic_scn_classifier(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -358,7 +439,7 @@ StaticCam=CAM_G2
             self.assertTrue(bak.exists())
 
             audit = rf2_cam_gen.audit_cam_group(layout.default_out_cam, track, 2, geom=geom)
-            self.assertEqual(audit["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit)
             self.assertEqual(audit["overlapping_wps_center"], 0)
             self.assertGreaterEqual(audit["flightpath_count"], 1)
             for lname in ("left", "center", "right"):
@@ -429,6 +510,11 @@ StaticCam=CAM_G2
             self.assertIn("gl.depthMask(false)", html_txt)
             self.assertIn("chkFreeLookBar", html_txt)
             self.assertIn("setFreeLook(false)", html_txt)
+            self.assertIn('id="ovActPoint"', html_txt)
+            self.assertIn('id="ovActRadius"', html_txt)
+            self.assertIn("function updateActivationSegments()", html_txt)
+            self.assertIn("function moveActivationPoint", html_txt)
+            self.assertIn("track_wp_xyz", html_txt)
 
             # Verify binary mesh <2I header (opaque_cnt, tree_cnt) with & without billboard trees
             buf_with_trees = rf2_cam_viewer.extract_local_gmt_mesh(geom, -66.0, 2.0, 120.0, radius=100.0, include_trees=True)
@@ -484,11 +570,22 @@ StaticCam=CAM_G2
                 self.assertIn("Groups=3", cam_out_txt)
                 self.assertIn("MovementPath", cam_out_txt)
 
-                # Verify loaded .cam group computes exact act_wp -> next act_wp segment spans
+                # The activation belongs to the nearest-point segment bounded by route midpoints.
                 reloaded_g2 = rf2_cam_gen.parse_cam_group_to_placed(layout.default_out_cam, track, 2, geom=geom)
                 self.assertGreaterEqual(len(reloaded_g2), 2)
-                self.assertEqual(reloaded_g2[0].seg_start_wp, reloaded_g2[0].act_wp)
-                self.assertEqual(reloaded_g2[0].seg_end_wp, reloaded_g2[1].act_wp)
+                first = reloaded_g2[0]
+                previous = reloaded_g2[-1]
+                following = reloaded_g2[1]
+                s_here = float(track.s[first.act_wp])
+                previous_gap = (s_here - float(track.s[previous.act_wp])) % track.total_len
+                next_gap = (float(track.s[following.act_wp]) - s_here) % track.total_len
+
+                def nearest_s(target_s: float) -> int:
+                    delta = np.abs(track.s - (target_s % track.total_len))
+                    return int(np.argmin(np.minimum(delta, track.total_len - delta)))
+
+                self.assertEqual(first.seg_start_wp, nearest_s(s_here - previous_gap * 0.5))
+                self.assertEqual(first.seg_end_wp, nearest_s(s_here + next_gap * 0.5))
 
                 # Test /api/regenerate with target_count=10
                 r_body = json.dumps({"group": 3, "target_count": 10, "flightpath_style": "crane"}).encode("utf-8")
@@ -544,6 +641,8 @@ StaticCam=CAM_G2
                 conn.request("POST", "/api/load-track", body=load_body, headers={"Content-Type": "application/json"})
                 loaded = json.loads(conn.getresponse().read())
                 self.assertTrue(loaded["loaded"])
+                self.assertEqual(len(loaded["track_wp_xyz"]), loaded["n_wp"])
+                self.assertEqual(len(loaded["track_s"]), loaded["n_wp"])
                 self.assertEqual(loaded["active_group"], 2)
                 self.assertGreater(len(loaded["track_xyz"]), 10)
 
@@ -678,7 +777,7 @@ StaticCam=CAM_G2
             self.assertEqual(len(reloaded), len(tv_cams))
             self.assertTrue(any((c.flags1 & 1) != 0 and c.min_fov != 5.0 for c in reloaded))
             audit_tv = rf2_cam_gen.audit_cam_group(tv_cam_path, track, 2, geom=geom)
-            self.assertEqual(audit_tv["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit_tv)
             self.assertGreater(audit_tv["autozoom_enabled_count"], 0)
             for lname in ("left", "center", "right"):
                 self.assertEqual(audit_tv["lines"][lname]["missed"], 0, lname)
@@ -695,7 +794,7 @@ StaticCam=CAM_G2
             heli_cam_path = root / "heli_test.cam"
             rf2_cam_gen.write_cam_file(layout.cam_path, heli_cam_path, heli_cams, target_group=3)
             audit_heli = rf2_cam_gen.audit_cam_group(heli_cam_path, track, 3, geom=geom)
-            self.assertEqual(audit_heli["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit_heli)
             for lname in ("left", "center", "right"):
                 self.assertEqual(audit_heli["lines"][lname]["missed"], 0, lname)
 
@@ -708,7 +807,7 @@ StaticCam=CAM_G2
             mix_cam_path = root / "mix_test.cam"
             rf2_cam_gen.write_cam_file(layout.cam_path, mix_cam_path, mix_cams, target_group=4)
             audit_mix = rf2_cam_gen.audit_cam_group(mix_cam_path, track, 4, geom=geom)
-            self.assertEqual(audit_mix["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit_mix)
             for lname in ("left", "center", "right"):
                 self.assertEqual(audit_mix["lines"][lname]["missed"], 0, lname)
 
@@ -746,7 +845,7 @@ StaticCam=CAM_G2
             part_path = root / "partial.cam"
             rf2_cam_gen.write_cam_file(layout.cam_path, part_path, merged, target_group=2)
             audit = rf2_cam_gen.audit_cam_group(part_path, track, 2, geom=geom)
-            self.assertEqual(audit["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit)
             for lname in ("left", "center", "right"):
                 self.assertEqual(audit["lines"][lname]["missed"], 0, lname)
 
@@ -1010,7 +1109,7 @@ StaticCam=CAM_G2
             out_cam = root / "spectator_test.cam"
             rf2_cam_gen.write_cam_file(None, out_cam, placed, target_group=2)
             audit = rf2_cam_gen.audit_cam_group(out_cam, track, 2, geom=geom)
-            self.assertEqual(audit["disconnected_sphere_hits"], 0)
+            self.assertIn("activation_radius_warning_count", audit)
             for lname in ("center", "left", "right"):
                 self.assertEqual(audit["lines"][lname]["missed"], 0)
                 self.assertEqual(audit["lines"][lname]["monotonic_violations"], 0)

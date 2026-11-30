@@ -59,6 +59,14 @@ class CandidateCam:
 
 
 @dataclass
+class ActivationPoint:
+    pos: np.ndarray
+    radius: float
+    wp_idx: int
+    radius_is_manual: bool = True
+
+
+@dataclass
 class PlacedCam:
     name: str
     cam_type: str          # "TrackingCam" or "StaticCam"
@@ -89,6 +97,107 @@ class PlacedCam:
     control_points: list[list[float]] = field(default_factory=list)
     min_fov: float = 5.0
     max_zoom_factor: float = 0.10
+    activation_points: list[ActivationPoint] = field(default_factory=list)
+
+
+def activation_points_for_cam(cam: PlacedCam) -> list[ActivationPoint]:
+    if cam.activation_points:
+        return cam.activation_points
+    return [ActivationPoint(cam.act_pos, cam.act_radius, cam.act_wp, radius_is_manual=False)]
+
+
+def parse_activation_points(raw_points: list[dict], track: AIWTrack) -> list[ActivationPoint]:
+    points: list[ActivationPoint] = []
+    for raw in raw_points:
+        raw_pos = raw.get("pos", raw.get("act"))
+        raw_wp = raw.get("wp_idx", raw.get("act_wp"))
+        if raw_pos is None and raw_wp is None:
+            raise ValueError("Activation point needs a position or waypoint index.")
+        if raw_pos is None:
+            wp_idx = int(raw_wp) % len(track.pts)
+            pos = track.pts[wp_idx].copy()
+        else:
+            pos = np.asarray(raw_pos, dtype=np.float64)
+            if pos.shape != (3,) or not np.all(np.isfinite(pos)):
+                raise ValueError("Activation point position must contain three finite coordinates.")
+            wp_idx = (
+                int(raw_wp) % len(track.pts)
+                if raw_wp is not None
+                else int(np.argmin(np.sum((track.pts - pos[None, :]) ** 2, axis=1)))
+            )
+        raw_radius = raw.get("radius", raw.get("rad", 14.0))
+        radius = float(raw_radius)
+        if not math.isfinite(radius) or radius <= 0.0:
+            raise ValueError("Activation radius must be a positive finite number.")
+        points.append(ActivationPoint(pos=pos, radius=radius, wp_idx=wp_idx))
+    if not points:
+        raise ValueError("At least one activation point is required.")
+    return points
+
+
+def _wp_nearest_s(track: AIWTrack, target_s: float) -> int:
+    delta = np.abs(track.s - (target_s % track.total_len))
+    return int(np.argmin(np.minimum(delta, track.total_len - delta)))
+
+
+def _wp_midpoint(track: AIWTrack, start_wp: int, end_wp: int) -> int:
+    start_s = float(track.s[int(start_wp) % len(track.pts)])
+    end_s = float(track.s[int(end_wp) % len(track.pts)])
+    span = (end_s - start_s) % track.total_len
+    return _wp_nearest_s(track, start_s + span * 0.5)
+
+
+def activation_segments_for_anchors(
+    track: AIWTrack,
+    anchors: list[tuple[int, int, int]],
+) -> dict[tuple[int, int], tuple[int, int, float]]:
+    ordered = sorted(
+        (float(track.s[int(wp_idx) % len(track.pts)]), cam_idx, point_idx)
+        for cam_idx, point_idx, wp_idx in anchors
+    )
+    if not ordered:
+        return {}
+    n = len(track.pts)
+    if len(ordered) == 1:
+        _s, cam_idx, point_idx = ordered[0]
+        return {(cam_idx, point_idx): (0, n - 1, track.total_len)}
+    else:
+        segments: dict[tuple[int, int], tuple[int, int, float]] = {}
+        for idx, (point_s, cam_idx, point_idx) in enumerate(ordered):
+            prev_s = ordered[idx - 1][0]
+            next_s = ordered[(idx + 1) % len(ordered)][0]
+            prev_gap = (point_s - prev_s) % track.total_len
+            next_gap = (next_s - point_s) % track.total_len
+            start_s = (point_s - prev_gap * 0.5) % track.total_len
+            end_s = (point_s + next_gap * 0.5) % track.total_len
+            segments[(cam_idx, point_idx)] = (
+                _wp_nearest_s(track, start_s),
+                _wp_nearest_s(track, end_s),
+                (prev_gap + next_gap) * 0.5,
+            )
+        return segments
+
+
+def update_activation_segments(track: AIWTrack, cams: list[PlacedCam]) -> None:
+    anchors = [
+        (cam_idx, point_idx, int(point.wp_idx))
+        for cam_idx, cam in enumerate(cams)
+        for point_idx, point in enumerate(activation_points_for_cam(cam))
+    ]
+    segments = activation_segments_for_anchors(track, anchors)
+    if not segments:
+        return
+    n = len(track.pts)
+    for cam_idx, cam in enumerate(cams):
+        points = activation_points_for_cam(cam)
+        first = points[0]
+        cam.act_pos = first.pos.copy()
+        cam.act_radius = float(first.radius)
+        cam.act_wp = int(first.wp_idx) % n
+        start_wp, end_wp, span_m = segments[(cam_idx, 0)]
+        cam.seg_start_wp = start_wp
+        cam.seg_end_wp = end_wp
+        cam.vis_span_m = round(span_m, 1)
 
 
 PRESET_DEFAULTS: dict[str, dict] = {
@@ -463,13 +572,26 @@ def parse_cam_group_to_placed(
         if not (gv & group_mask):
             continue
         pm = re.search(r"Position=\(([^)]+)\)", body)
-        am = re.search(r"ActivationLocation=\(([^)]+)\)", body)
-        if not pm or not am:
+        act_matches = re.findall(r"ActivationLocation=\(([^)]+)\)", body)
+        if not pm or not act_matches:
             continue
         pos = -np.array([float(x) for x in pm.group(1).split(",")], dtype=np.float64)
-        act_p = -np.array([float(x) for x in am.group(1).split(",")], dtype=np.float64)
-        rm = re.search(r"ActivationRadius=\(([^)]+)\)", body)
-        act_rad = float(rm.group(1)) if rm else 14.0
+        act_positions = [
+            -np.array([float(x) for x in match.split(",")], dtype=np.float64)
+            for match in act_matches
+        ]
+        radius_matches = re.findall(r"ActivationRadius=\(([^)]+)\)", body)
+        act_radii = [float(radius) for radius in radius_matches]
+        activation_points = [
+            ActivationPoint(
+                pos=act_p,
+                radius=act_radii[idx] if idx < len(act_radii) else 14.0,
+                wp_idx=int(np.argmin(np.sum((track.pts - act_p[None, :]) ** 2, axis=1))),
+            )
+            for idx, act_p in enumerate(act_positions)
+        ]
+        act_p = activation_points[0].pos
+        act_rad = activation_points[0].radius
         fovm = re.search(r"Fov=\(([^)]+)\)", body)
         fov_vals = [float(x) for x in fovm.group(1).split(",")] if fovm else [35.0, 35.0]
         f1m = re.search(r"Flags1=\((\d+)\)", body)
@@ -515,7 +637,7 @@ def parse_cam_group_to_placed(
                 aim=aim,
                 act_pos=act_p,
                 act_radius=act_rad,
-                act_wp=awp,
+                act_wp=activation_points[0].wp_idx,
                 seg_start_wp=awp,
                 seg_end_wp=seg_e,
                 fov_min=float(fov_vals[0]),
@@ -535,26 +657,12 @@ def parse_cam_group_to_placed(
                 control_points=ctrl_pts,
                 min_fov=min_fov,
                 max_zoom_factor=max_zoom,
+                activation_points=activation_points,
             )
         )
 
     placed.sort(key=lambda c: c.act_wp)
-    max_span_wps = max(8, int(round(600.0 / track.wp_step_m)))
-    if len(placed) >= 2:
-        for i, cam in enumerate(placed):
-            next_awp = placed[(i + 1) % len(placed)].act_wp
-            span_wps = (next_awp - cam.act_wp) % n
-            if span_wps <= 0:
-                span_wps = min(n, max_span_wps)
-            span_wps = max(8, min(span_wps, max_span_wps))
-            cam.seg_start_wp = cam.act_wp
-            cam.seg_end_wp = (cam.act_wp + span_wps) % n
-            cam.vis_span_m = round(span_wps * track.wp_step_m, 1)
-    elif len(placed) == 1:
-        span_wps = min(n - 1, max(8, int(round(300.0 / track.wp_step_m))))
-        placed[0].seg_start_wp = placed[0].act_wp
-        placed[0].seg_end_wp = (placed[0].act_wp + span_wps) % n
-        placed[0].vis_span_m = round(span_wps * track.wp_step_m, 1)
+    update_activation_segments(track, placed)
     return placed
 
 
@@ -1237,9 +1345,10 @@ def solve_lap_coverage(
 
     out: list[tuple[CandidateCam, int, int, int]] = []
     for c, _cw, u, v in best_chain:
-        act_wp = (chosen_start + u) % n
-        end_wp = (chosen_start + v) % n
-        out.append((c, act_wp, act_wp, end_wp))
+        seg_start_wp = (chosen_start + u) % n
+        seg_end_wp = (chosen_start + v) % n
+        act_wp = _wp_midpoint(track, seg_start_wp, seg_end_wp)
+        out.append((c, act_wp, seg_start_wp, seg_end_wp))
 
     rot = min(range(len(out)), key=lambda idx: out[idx][1])
     return out[rot:] + out[:rot]
@@ -1345,8 +1454,14 @@ def _placed_from_override_entry(
         pos = np.asarray(entry.get("pos") or track.pts[0] + np.array([6.0, 1.8, 0.0]), dtype=np.float64)
         mov_rate = 0.0
 
-    awp = int(entry.get("act_wp") if "act_wp" in entry else np.argmin(np.sum((track.pts - pos[None, :]) ** 2, axis=1))) % n
-    act_p = track.pts[awp].copy()
+    if "activation_points" in entry:
+        activation_points = parse_activation_points(entry["activation_points"], track)
+        awp = activation_points[0].wp_idx
+        act_p = activation_points[0].pos.copy()
+    else:
+        awp = int(entry.get("act_wp") if "act_wp" in entry else np.argmin(np.sum((track.pts - pos[None, :]) ** 2, axis=1))) % n
+        act_p = track.pts[awp].copy()
+        activation_points = []
     aim_raw = entry.get("aim")
     aim = np.asarray(aim_raw, dtype=np.float64) if aim_raw else (act_p + np.array([0.0, 0.85, 0.0]))
     fov = float(entry.get("fov") or 34.0)
@@ -1357,7 +1472,7 @@ def _placed_from_override_entry(
 
     r_min = float(min(max(track.width[awp, 2], track.width[awp, 3]), max(track.width[awp, 0], track.width[awp, 1]) + 2.5)) + 2.5
     d_other = compute_nonlocal_clearance(act_p, awp, track, local_arc_guard=35.0)
-    r_safe = max(r_min, min(14.0, d_other - 4.0))
+    r_safe = activation_points[0].radius if activation_points else max(r_min, min(14.0, d_other - 4.0))
 
     gy = geom.sample_ground_y(float(pos[0]), float(pos[2]), float(pos[1] - 1.8), max_delta=10.0)
     dy_ground = float(pos[1] - gy) if gy is not None else 1.8
@@ -1395,6 +1510,7 @@ def _placed_from_override_entry(
         control_points=ctrl_pts,
         min_fov=min_fov,
         max_zoom_factor=max_zoom,
+        activation_points=activation_points,
     )
 
 
@@ -1600,7 +1716,12 @@ def build_placed_cameras(
         elif "dx" in ov or "dy" in ov or "dz" in ov:
             pos = pos + np.array([float(ov.get("dx", 0.0)), float(ov.get("dy", 0.0)), float(ov.get("dz", 0.0))])
 
-        if "act_wp" in ov:
+        activation_points = []
+        if "activation_points" in ov:
+            activation_points = parse_activation_points(ov["activation_points"], track)
+            awp = activation_points[0].wp_idx
+            act_p = activation_points[0].pos.copy()
+        elif "act_wp" in ov:
             awp = int(ov["act_wp"]) % n
             act_p = track.pts[awp].copy()
         if "type" in ov and ov["type"] in ("TrackingCam", "StaticCam"):
@@ -1618,6 +1739,8 @@ def build_placed_cameras(
         r_safe = min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0)
         if r_safe < r_min:
             r_safe = r_min
+        if activation_points:
+            r_safe = activation_points[0].radius
 
         seg_len_m = float(((seg_e - seg_s) % n) * wstep)
         min_fov = 5.0
@@ -1757,6 +1880,7 @@ def build_placed_cameras(
                 control_points=ctrl_pts,
                 min_fov=min_fov,
                 max_zoom_factor=max_zoom,
+                activation_points=activation_points,
             )
         )
 
@@ -1812,29 +1936,47 @@ def build_placed_cameras(
                 placed.append(_placed_from_override_entry(entry, track, geom, target_group))
         placed.sort(key=lambda cam: cam.act_wp)
 
-    return _recompute_peer_activation_radii(track, placed)
+    return _finalize_activation_layout(track, placed)
 
 
 def _recompute_peer_activation_radii(track: AIWTrack, cams: list[PlacedCam]) -> list[PlacedCam]:
     """Ensure activation spheres around the lap satisfy local road bounds without hairpin or peer overlap."""
     if not cams:
         return cams
-    act_arr = np.asarray([c.act_pos for c in cams], dtype=np.float64)
-    for idx, c in enumerate(cams):
-        awp = int(c.act_wp) % len(track.pts)
-        r_min = float(min(max(track.width[awp, 2], track.width[awp, 3]), max(track.width[awp, 0], track.width[awp, 1]) + 2.5)) + 2.5
-        d_other = compute_nonlocal_clearance(c.act_pos, awp, track, local_arc_guard=35.0)
-        if len(act_arr) > 1:
-            peer_dists = np.linalg.norm(act_arr - c.act_pos[None, :], axis=1)
-            peer_dists[idx] = 1e9
-            d_peer = float(np.min(peer_dists))
-        else:
-            d_peer = 999.0
-        r_safe = min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0)
-        if r_safe < r_min:
-            r_safe = r_min
-        c.act_radius = float(r_safe)
-        c.hairpin_clearance = float(d_other)
+    all_points = [
+        (cam_idx, point)
+        for cam_idx, cam in enumerate(cams)
+        for point in activation_points_for_cam(cam)
+    ]
+    for cam_idx, cam in enumerate(cams):
+        points = activation_points_for_cam(cam)
+        for point_idx, point in enumerate(points):
+            awp = int(point.wp_idx) % len(track.pts)
+            r_min = float(
+                min(max(track.width[awp, 2], track.width[awp, 3]), max(track.width[awp, 0], track.width[awp, 1]) + 2.5)
+            ) + 2.5
+            d_other = compute_nonlocal_clearance(point.pos, awp, track, local_arc_guard=35.0)
+            peer_dists = [
+                float(np.linalg.norm(other.pos - point.pos))
+                for other_cam_idx, other in all_points
+                if other_cam_idx != cam_idx
+            ]
+            d_peer = min(peer_dists) if peer_dists else 999.0
+            r_safe = min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0)
+            r_safe = max(r_min, r_safe)
+            if not point.radius_is_manual:
+                point.radius = float(r_safe)
+            if point_idx == 0:
+                cam.act_pos = point.pos.copy()
+                cam.act_wp = awp
+                cam.act_radius = float(point.radius)
+                cam.hairpin_clearance = float(d_other)
+    return cams
+
+
+def _finalize_activation_layout(track: AIWTrack, cams: list[PlacedCam]) -> list[PlacedCam]:
+    _recompute_peer_activation_radii(track, cams)
+    update_activation_segments(track, cams)
     return cams
 
 
@@ -2073,7 +2215,7 @@ def generate_helicam_group(
                 path_move_mode=path_move_mode,
             )
         )
-    return _recompute_peer_activation_radii(track, placed)
+    return _finalize_activation_layout(track, placed)
 
 
 def _blend_tv_helicam(
@@ -2174,7 +2316,7 @@ def _blend_tv_helicam(
         else:
             out.append(tv_placed[i])
             i += 1
-    return _recompute_peer_activation_radii(track, out)
+    return _finalize_activation_layout(track, out)
 
 
 def generate_preset_group(
@@ -2417,7 +2559,9 @@ def _solve_sector_dp(
             p = parent[cur]
             assert p is not None
             u, c, _cw, v = p
-            chain.append((c, (start_wp + u) % n, (start_wp + u) % n, (start_wp + v) % n))
+            seg_start_wp = (start_wp + u) % n
+            seg_end_wp = (start_wp + v) % n
+            chain.append((c, _wp_midpoint(track, seg_start_wp, seg_end_wp), seg_start_wp, seg_end_wp))
             cur = u
         chain.reverse()
         return chain
@@ -2432,7 +2576,9 @@ def _solve_sector_dp(
         v = max(u + 1, min(span_wps, v))
         tgt_wp = (start_wp + (u + v) // 2) % n
         best_c = min(pool, key=lambda c: (abs(((c.wp_idx - tgt_wp + n // 2) % n) - n // 2), -c.score))
-        out_fb.append((best_c, (start_wp + u) % n, (start_wp + u) % n, (start_wp + v) % n))
+        seg_start_wp = (start_wp + u) % n
+        seg_end_wp = (start_wp + v) % n
+        out_fb.append((best_c, _wp_midpoint(track, seg_start_wp, seg_end_wp), seg_start_wp, seg_end_wp))
     return out_fb
 
 
@@ -2654,7 +2800,7 @@ def regenerate_selected_sectors(
     new_names = [c.name for c in new_sector_cams]
     merged = kept_cams + new_sector_cams
     merged.sort(key=lambda c: c.act_wp)
-    _recompute_peer_activation_radii(track, merged)
+    _finalize_activation_layout(track, merged)
 
     max_span_wps = max(8, int(round(900.0 / track.wp_step_m)))
     if len(merged) >= 2:
@@ -2689,7 +2835,6 @@ def regenerate_selected_sectors(
 def format_cam_block(cam: PlacedCam) -> str:
     """Format a PlacedCam into an rFactor 2 .CAM text block with negated world coordinates & optional MovementPath."""
     p_cam = -cam.pos
-    p_act = -cam.act_pos
     pitch, yaw, roll = compute_rf2_orientation(cam.pos, cam.aim)
     lines = [
         f"{cam.cam_type}={cam.name}",
@@ -2743,8 +2888,18 @@ def format_cam_block(cam: PlacedCam) -> str:
             "  ShadowParams=(0.000000,0.000,0.000)",
             f"  Position=({p_cam[0]:.6f}, {p_cam[1]:.6f}, {p_cam[2]:.6f})",
             f"  Orientation=({pitch:.6f}, {yaw:.6f}, {roll:.6f})",
-            f"  ActivationLocation=({p_act[0]:.6f}, {p_act[1]:.6f}, {p_act[2]:.6f})",
-            f"  ActivationRadius=({cam.act_radius:.6f})",
+        ]
+    )
+    for point in activation_points_for_cam(cam):
+        p_act = -point.pos
+        lines.extend(
+            [
+                f"  ActivationLocation=({p_act[0]:.6f}, {p_act[1]:.6f}, {p_act[2]:.6f})",
+                f"  ActivationRadius=({point.radius:.6f})",
+            ]
+        )
+    lines.extend(
+        [
             f"  ListenerVol=({1.4 if cam.cam_type == 'StaticCam' else 1.2:.6f})",
             "  RainVol=(1.000000)",
             f"  Groups={int(cam.groups_mask)}",
@@ -2833,7 +2988,7 @@ def audit_cam_group(
     group_bit: int,
     geom: rf2_gmt.SpatialTrackGeometry | None = None,
 ) -> dict:
-    """Simulate 3-line traversal around all AIW waypoints for a camera group and report diagnostics."""
+    """Simulate nearest-activation-point handoffs on 3 AIW lines and report diagnostics."""
     _, blocks = parse_existing_cam_blocks(cam_path)
     group_mask = 1 << (group_bit - 1)
     cams: list[dict] = []
@@ -2853,6 +3008,16 @@ def audit_cam_group(
         pos = -np.array([float(x) for x in pm.group(1).split(",")])
         acts = [-np.array([float(x) for x in m.split(",")]) for m in re.findall(r"ActivationLocation=\(([^)]+)\)", body)]
         rads = [float(x) for x in re.findall(r"ActivationRadius=\(([^)]+)\)", body)]
+        if not acts:
+            continue
+        points = [
+            (
+                act_p,
+                rads[idx] if idx < len(rads) else 14.0,
+                int(np.argmin(np.sum((track.pts - act_p[None, :]) ** 2, axis=1))),
+            )
+            for idx, act_p in enumerate(acts)
+        ]
         f1 = int(f1m.group(1)) if f1m else 0
         fov = [float(x) for x in fovm.group(1).split(",")] if fovm else [35.0, 35.0]
         has_path = "MovementPath" in body and "ControlPoint=" in body
@@ -2862,7 +3027,7 @@ def audit_cam_group(
                 "name": cname,
                 "groups": gv,
                 "pos": pos,
-                "acts": list(zip(acts, rads)),
+                "acts": points,
                 "flags1": f1,
                 "fov": fov,
                 "has_path": has_path,
@@ -2876,61 +3041,87 @@ def audit_cam_group(
         "right": track.pts - track.lat_left * np.maximum(0.5, track.width[:, 1] - 0.5)[:, None],
     }
 
+    activation_order: list[tuple[float, int, int, int]] = []
+    for cam_idx, cam in enumerate(cams):
+        for point_idx, (_act_p, _rad, wp_idx) in enumerate(cam["acts"]):
+            activation_order.append((float(track.s[wp_idx]), cam_idx, point_idx, wp_idx))
+    activation_order.sort()
+    activation_s = np.asarray([entry[0] for entry in activation_order], dtype=np.float64)
+    if len(activation_order):
+        route_delta = np.abs(track.s[:, None] - activation_s[None, :])
+        nearest_anchor = np.argmin(np.minimum(route_delta, track.total_len - route_delta), axis=1)
+        anchor_camera_idx = np.asarray([entry[1] for entry in activation_order], dtype=np.int32)
+
     disconnected_hits = 0
     disconnected_names: list[str] = []
-    cam_primary_wp: list[int] = []
-    for c in cams:
-        hits = np.zeros(n, dtype=bool)
-        for act_p, rad in c["acts"]:
-            hits |= np.linalg.norm(track.pts - act_p[None, :], axis=1) <= rad
-        idx_h = np.where(hits)[0]
-        if len(idx_h) == 0:
-            cam_primary_wp.append(-1)
-            continue
-        diffs = np.diff(idx_h)
-        runs = int(np.sum(diffs > 1)) + 1
-        if runs > 1 and idx_h[0] == 0 and idx_h[-1] == n - 1:
-            runs -= 1
-        if runs > 1:
-            disconnected_hits += 1
-            disconnected_names.append(c["name"])
-        cam_primary_wp.append(int(idx_h[0]))
+    all_points = [
+        (cam_idx, act_p, rad, wp_idx, point_idx)
+        for cam_idx, cam in enumerate(cams)
+        for point_idx, (act_p, rad, wp_idx) in enumerate(cam["acts"])
+    ]
+    radius_warnings: list[dict] = []
+    for cam_idx, act_p, radius, wp_idx, point_idx in all_points:
+        # Keep sphere intersections diagnostic; camera ownership is route-nearest, not radius-based.
+        sphere_hits = np.linalg.norm(track.pts - act_p[None, :], axis=1) <= radius
+        hit_indices = np.where(sphere_hits)[0]
+        if len(hit_indices):
+            runs = int(np.sum(np.diff(hit_indices) > 1)) + 1
+            if runs > 1 and hit_indices[0] == 0 and hit_indices[-1] == n - 1:
+                runs -= 1
+            if runs > 1:
+                disconnected_hits += 1
+                disconnected_names.append(f"{cams[cam_idx]['name']}[{point_idx + 1}]")
 
-    order = sorted([i for i, w in enumerate(cam_primary_wp) if w >= 0], key=lambda i: cam_primary_wp[i])
+        peer_distances = [
+            float(np.linalg.norm(other_pos - act_p))
+            for other_idx, other_pos, _other_rad, _other_wp, _other_point_idx in all_points
+            if other_idx != cam_idx
+        ]
+        d_peer = min(peer_distances) if peer_distances else 999.0
+        d_other = compute_nonlocal_clearance(act_p, wp_idx, track, local_arc_guard=35.0)
+        r_min = float(
+            min(max(track.width[wp_idx, 2], track.width[wp_idx, 3]), max(track.width[wp_idx, 0], track.width[wp_idx, 1]) + 2.5)
+        ) + 2.5
+        safe_radius = max(r_min, min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0))
+        if radius > safe_radius + 1e-3:
+            radius_warnings.append(
+                {
+                    "camera": cams[cam_idx]["name"],
+                    "point": point_idx + 1,
+                    "radius_m": round(float(radius), 2),
+                    "safe_radius_m": round(float(safe_radius), 2),
+                }
+            )
 
     overlap_wps = 0
     line_stats: dict[str, dict] = {}
     for lname, traj in lines.items():
-        active_counts = np.zeros(n, dtype=np.int32)
-        hit_cam_at_wp = np.full(n, -1, dtype=np.int32)
-        for rank, cidx in enumerate(order):
-            c = cams[cidx]
-            h = np.zeros(n, dtype=bool)
-            for act_p, rad in c["acts"]:
-                h |= np.linalg.norm(traj - act_p[None, :], axis=1) <= rad
-            active_counts += h.astype(np.int32)
-            hit_cam_at_wp[h] = rank
+        sphere_counts = np.zeros(n, dtype=np.int32)
+        for _cam_idx, act_p, radius, _wp_idx, _point_idx in all_points:
+            sphere_counts += (np.linalg.norm(traj - act_p[None, :], axis=1) <= radius).astype(np.int32)
 
-        ov = int(np.sum(active_counts > 1))
+        ov = int(np.sum(sphere_counts > 1))
         if lname == "center":
             overlap_wps = ov
 
         seq: list[int] = []
         for wi in range(n):
-            rc = int(hit_cam_at_wp[wi])
+            rc = int(nearest_anchor[wi]) if len(activation_order) else -1
             if rc >= 0 and (not seq or seq[-1] != rc):
                 seq.append(rc)
 
-        missed = len(order) - len(set(seq))
+        expected_cameras = {entry[1] for entry in activation_order}
+        triggered_cameras = {int(anchor_camera_idx[rank]) for rank in seq}
+        missed = len(expected_cameras - triggered_cameras)
         mono_viol = 0
-        if len(order) > 0:
+        if len(activation_order) > 0:
             for a, b in zip(seq, seq[1:]):
-                if b != (a + 1) % len(order):
+                if b != (a + 1) % len(activation_order):
                     mono_viol += 1
-            if len(seq) >= 2 and seq[0] not in (seq[-1], (seq[-1] + 1) % len(order)):
+            if len(seq) >= 2 and seq[0] not in (seq[-1], (seq[-1] + 1) % len(activation_order)):
                 mono_viol += 1
         line_stats[lname] = {
-            "triggered": len(set(seq)),
+            "triggered": len(triggered_cameras),
             "missed": missed,
             "overlapping_wps": ov,
             "monotonic_violations": mono_viol,
@@ -2946,8 +3137,8 @@ def audit_cam_group(
             gy = geom.sample_ground_y(float(c["pos"][0]), float(c["pos"][2]), float(c["pos"][1] - 1.8), max_delta=8.0)
             if gy is not None:
                 dy_grounds.append(float(c["pos"][1] - gy))
-            if c["acts"]:
-                tgt = (c["acts"][0][0] + np.array([0.0, 0.90, 0.0])).astype(np.float32)[None, :]
+            for act_p, _rad, _wp_idx in c["acts"]:
+                tgt = (act_p + np.array([0.0, 0.90, 0.0])).astype(np.float32)[None, :]
                 if not bool(geom.batch_los_visible(c["pos"].astype(np.float32), tgt)[0]):
                     occluded_acts += 1
 
@@ -2968,6 +3159,8 @@ def audit_cam_group(
         "disconnected_sphere_hits": disconnected_hits,
         "disconnected_names": disconnected_names[:10],
         "overlapping_wps_center": overlap_wps,
+        "activation_radius_warnings": radius_warnings[:20],
+        "activation_radius_warning_count": len(radius_warnings),
         "occluded_at_activation": occluded_acts,
         "dy_road_median": round(float(np.median(dy_roads)), 2) if dy_roads else None,
         "dy_ground_median": round(float(np.median(dy_grounds)), 2) if dy_grounds else None,
