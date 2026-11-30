@@ -98,6 +98,34 @@ class PlacedCam:
     min_fov: float = 5.0
     max_zoom_factor: float = 0.10
     activation_points: list[ActivationPoint] = field(default_factory=list)
+    clip_near: float = 0.0
+    clip_far: float = 0.0
+
+
+def default_clip_near(cam_type: str, flags1: int, tier: str, dy_road: float) -> float:
+    if cam_type == "TrackingCam" and (flags1 & 1 or tier == "helicam" or dy_road > 12.0):
+        return 1.0
+    return 0.5
+
+
+def default_clip_far(cam_type: str, flags1: int, tier: str, dy_road: float) -> float:
+    if cam_type == "TrackingCam":
+        return 3500.0 if (flags1 & 1 or tier == "helicam" or dy_road > 12.0) else 1450.0
+    return 1950.0
+
+
+def validate_clip_far(value: float) -> float:
+    far = float(value)
+    if not math.isfinite(far) or not 100.0 <= far <= 1_000_000.0:
+        raise ValueError("Distance culling must be between 100 and 1,000,000 meters.")
+    return far
+
+
+def validate_clip_near(value: float) -> float:
+    near = float(value)
+    if not math.isfinite(near) or near <= 0.0:
+        raise ValueError("Camera near clipping distance must be a positive finite number.")
+    return near
 
 
 def activation_points_for_cam(cam: PlacedCam) -> list[ActivationPoint]:
@@ -604,6 +632,9 @@ def parse_cam_group_to_placed(
         min_fov = float(mfovm.group(1)) if mfovm else 5.0
         mzm = re.search(r"MaximumZoomFactor=\(([^)]+)\)", body)
         max_zoom = float(mzm.group(1)) if mzm else 0.10
+        clipm = re.search(r"ClipPlanes=\(([^,]+),\s*([^)]+)\)", body)
+        clip_near = float(clipm.group(1)) if clipm else 0.0
+        clip_far = float(clipm.group(2)) if clipm else 0.0
 
         cpts_matches = re.findall(r"ControlPoint=\(([^)]+)\)", body)
         ctrl_pts = [[-float(v) for v in m.split(",")] for m in cpts_matches]
@@ -658,6 +689,8 @@ def parse_cam_group_to_placed(
                 min_fov=min_fov,
                 max_zoom_factor=max_zoom,
                 activation_points=activation_points,
+                clip_near=clip_near,
+                clip_far=clip_far,
             )
         )
 
@@ -2339,6 +2372,7 @@ def generate_preset_group(
     heli_offset: float | None = None,
     heli_auto_zoom: bool | None = None,
     path_move_mode: str | None = None,
+    clip_far: float | None = None,
     cand_cache_dir: Path | None = None,
     overrides: dict | None = None,
     progress_cb: Callable[[str, float], None] | None = None,
@@ -2358,6 +2392,7 @@ def generate_preset_group(
     eff_path_mode = str(path_move_mode if path_move_mode is not None else defs.get("path_move_mode", "chase")).lower()
     if eff_path_mode not in ("chase", "fixed_mps"):
         eff_path_mode = "chase"
+    eff_clip_far = validate_clip_far(clip_far) if clip_far is not None else None
     eff_spacing = float(spacing if spacing is not None else defs["spacing"])
     eff_count = (
         max(2 if pkey == "helicam" else 4, int(target_count))
@@ -2442,6 +2477,10 @@ def generate_preset_group(
                 path_move_mode=eff_path_mode,
             )
 
+    if eff_clip_far is not None:
+        for cam in placed:
+            cam.clip_far = eff_clip_far
+
     params_used = {
         "preset": pkey,
         "target_count": eff_count,
@@ -2456,6 +2495,7 @@ def generate_preset_group(
         "heli_offset": eff_heli_off,
         "heli_auto_zoom": eff_heli_zoom,
         "path_move_mode": eff_path_mode,
+        "clip_far": eff_clip_far,
     }
     return placed, params_used
 
@@ -2604,6 +2644,7 @@ def regenerate_selected_sectors(
     heli_offset: float | None = None,
     heli_auto_zoom: bool | None = None,
     path_move_mode: str | None = None,
+    clip_far: float | None = None,
     cand_cache_dir: Path | None = None,
     progress_cb: Callable[[str, float], None] | None = None,
 ) -> tuple[list[PlacedCam], list[str], dict]:
@@ -2630,6 +2671,7 @@ def regenerate_selected_sectors(
             heli_offset=heli_offset,
             heli_auto_zoom=heli_auto_zoom,
             path_move_mode=path_move_mode,
+            clip_far=clip_far,
             cand_cache_dir=cand_cache_dir,
             progress_cb=progress_cb,
         )
@@ -2649,6 +2691,7 @@ def regenerate_selected_sectors(
     eff_heli_off = float(heli_offset if heli_offset is not None else defs["heli_offset"])
     eff_heli_zoom = bool(defs["heli_auto_zoom"] if heli_auto_zoom is None else heli_auto_zoom)
     eff_path_mode = str(path_move_mode if path_move_mode is not None else defs.get("path_move_mode", "chase")).lower()
+    eff_clip_far = validate_clip_far(clip_far) if clip_far is not None else None
     if eff_path_mode not in ("chase", "fixed_mps"):
         eff_path_mode = "chase"
     eff_spacing = float(spacing if spacing is not None else defs["spacing"])
@@ -2798,6 +2841,9 @@ def regenerate_selected_sectors(
                 new_sector_cams.append(sc)
 
     new_names = [c.name for c in new_sector_cams]
+    if eff_clip_far is not None:
+        for cam in new_sector_cams:
+            cam.clip_far = eff_clip_far
     merged = kept_cams + new_sector_cams
     merged.sort(key=lambda c: c.act_wp)
     _finalize_activation_layout(track, merged)
@@ -2828,6 +2874,7 @@ def regenerate_selected_sectors(
         "heli_offset": eff_heli_off,
         "heli_auto_zoom": eff_heli_zoom,
         "path_move_mode": eff_path_mode,
+        "clip_far": eff_clip_far,
     }
     return merged, new_names, params_used
 
@@ -2836,6 +2883,14 @@ def format_cam_block(cam: PlacedCam) -> str:
     """Format a PlacedCam into an rFactor 2 .CAM text block with negated world coordinates & optional MovementPath."""
     p_cam = -cam.pos
     pitch, yaw, roll = compute_rf2_orientation(cam.pos, cam.aim)
+    clip_near = validate_clip_near(
+        cam.clip_near if cam.clip_near > 0 else default_clip_near(cam.cam_type, cam.flags1, cam.tier, cam.dy_road)
+    )
+    clip_far = validate_clip_far(
+        cam.clip_far if cam.clip_far > 0 else default_clip_far(cam.cam_type, cam.flags1, cam.tier, cam.dy_road)
+    )
+    if clip_far <= clip_near:
+        raise ValueError("Camera far clipping distance must be greater than its near clipping distance.")
     lines = [
         f"{cam.cam_type}={cam.name}",
         "{",
@@ -2847,14 +2902,14 @@ def format_cam_block(cam: PlacedCam) -> str:
         long_range = bool((cam.flags1 & 1) or cam.tier == "helicam" or cam.dy_road > 12.0)
         lines.extend(
             [
-                "  ClipPlanes=(1.000000, 3500.000000)" if long_range else "  ClipPlanes=(0.500000, 1450.000000)",
+                f"  ClipPlanes=({clip_near:.6f}, {clip_far:.6f})",
                 "  LODMultiplier=(8.000000)" if long_range else "  LODMultiplier=(6.000000)",
             ]
         )
     else:
         lines.extend(
             [
-                "  ClipPlanes=(0.500000, 1950.000000)",
+                f"  ClipPlanes=({clip_near:.6f}, {clip_far:.6f})",
                 "  LODMultiplier=(3.000000)",
             ]
         )

@@ -346,6 +346,30 @@ def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
                 "fov_min": round(float(c.get("fov_min", c["fov_max"])), 1),
                 "min_fov": round(float(c.get("min_fov", 5.0)), 2),
                 "max_zoom": round(float(c.get("max_zoom_factor", 0.10)), 3),
+                "clip_near": round(
+                    float(
+                        c.get("clip_near")
+                        or cam_gen.default_clip_near(
+                            str(c["cam_type"]),
+                            int(c["flags1"]),
+                            str(c["tier"]),
+                            float(c["dy_road"]),
+                        )
+                    ),
+                    3,
+                ),
+                "clip_far": round(
+                    float(
+                        c.get("clip_far")
+                        or cam_gen.default_clip_far(
+                            str(c["cam_type"]),
+                            int(c["flags1"]),
+                            str(c["tier"]),
+                            float(c["dy_road"]),
+                        )
+                    ),
+                    1,
+                ),
                 "flags1": int(c["flags1"]),
                 "tier": str(c["tier"]),
                 "dy_g": round(float(c["dy_ground"]), 2),
@@ -404,6 +428,7 @@ def empty_studio_payload(active_group: int = 2) -> dict:
             "heli_altitude": 35.0,
             "heli_offset": 24.0,
             "heli_auto_zoom": True,
+            "clip_far": 10000.0,
             "path_move_mode": "chase",
         },
         "track_xyz": [],
@@ -516,6 +541,7 @@ def render_studio_html(payload: dict) -> str:
   .list {{ flex: 1; overflow-y: auto; padding: 4px 8px; }}
   .item {{ padding: 6px 8px; border-radius: 6px; margin-bottom: 3px; cursor: pointer; border: 1px solid transparent; font-size: 12px; }}
   .item:hover {{ background: #21262d; }}
+  .item:focus-visible {{ outline: 2px solid #58a6ff; outline-offset: -2px; }}
   .item.sel {{ background: #1c2d42; border-color: #388bfd; }}
   .item.multi-sel {{ background: #1d2738; border-color: #d29922; }}
   .item.is-del {{ opacity: 0.45; text-decoration: line-through; }}
@@ -533,7 +559,7 @@ def render_studio_html(payload: dict) -> str:
   .b-flag {{ background: #30363d; color: #c9d1d9; }}
   #canvasWrap {{ position: relative; background: #0b0e12; overflow: hidden; }}
   #map {{ display: block; width: 100%; height: 100%; cursor: grab; }}
-  #map.draw-mode {{ cursor: crosshair; }}
+  #map.draw-mode, #map.add-camera-mode {{ cursor: crosshair; }}
   #map:active {{ cursor: grabbing; }}
   .overlay-bar {{ position: absolute; top: 10px; left: 10px; right: 80px; display: flex; gap: 6px; flex-wrap: wrap; background: rgba(22,27,34,0.92); padding: 6px 10px; border-radius: 8px; border: 1px solid #30363d; font-size: 11px; align-items: center; }}
   .overlay-bar label {{ display: flex; align-items: center; gap: 4px; cursor: pointer; }}
@@ -629,7 +655,10 @@ def render_studio_html(payload: dict) -> str:
   </div>
   <div class="hdr">
     <div id="summary" class="stats">Loading...</div>
-    <button class="btn" id="btnToggleRegen">Regenerate...</button>
+    <div style="display:flex;gap:4px;">
+      <button class="btn" id="btnSelectAll" title="Select every camera in the active group, including filtered-out cameras">Select All</button>
+      <button class="btn" id="btnToggleRegen">Regenerate...</button>
+    </div>
   </div>
   <input id="search" type="text" placeholder="Filter by name, km, hairpin, flightpath, helicam..." />
   <div class="filters">
@@ -648,7 +677,10 @@ def render_studio_html(payload: dict) -> str:
 <div id="canvasWrap">
   <canvas id="map"></canvas>
   <div class="overlay-bar">
-    <label><input type="checkbox" id="chkG1" /> Group 1</label>
+    <label><input type="checkbox" id="chkG1" checked /> G1</label>
+    <label><input type="checkbox" id="chkG2" checked /> G2</label>
+    <label><input type="checkbox" id="chkG3" checked /> G3</label>
+    <label><input type="checkbox" id="chkG4" checked /> G4</label>
     <label><input type="checkbox" id="chkCrowd" /> Crowd</label>
     <label><input type="checkbox" id="chkHP" checked /> Hairpins</label>
     <label><input type="checkbox" id="chkAct" checked /> Activation Spheres</label>
@@ -656,6 +688,7 @@ def render_studio_html(payload: dict) -> str:
     <button class="btn" id="btnFocus">Focus Selected</button>
     <button class="btn btn-warn" id="btnDrawPath">Draw Flightpath</button>
     <button class="btn" id="btnNewFpCam">+ New Flightpath Cam</button>
+    <button class="btn" id="btnAddCamera">+ New Camera</button>
   </div>
   <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking</div>
 </div>
@@ -745,6 +778,10 @@ def render_studio_html(payload: dict) -> str:
     <div class="row2">
       <div class="field"><label>Min FOV (deg)</label><input type="number" step="0.5" min="1" max="90" id="ovMinFov" value="5" /></div>
       <div class="field"><label>Max Zoom Factor</label><input type="number" step="0.01" min="0" max="1" id="ovMaxZoom" value="0.10" /></div>
+    </div>
+    <div class="row2">
+      <div class="field"><label>Distance Culling (m)</label><input type="number" step="100" min="100" max="1000000" id="ovClipFar" /></div>
+      <div></div>
     </div>
 
     <div class="fp-box">
@@ -953,6 +990,7 @@ def render_studio_html(payload: dict) -> str:
               <option value="fixed_mps">fixed_mps (absolute m/s)</option>
             </select>
           </div>
+          <div><label>Distance Culling (m)</label><input type="number" id="wzClipFar" min="100" max="1000000" step="100" value="10000" /></div>
         </div>
         <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;">
           <button class="btn" id="btnWizBack2">&larr; Back</button>
@@ -980,6 +1018,7 @@ def render_studio_html(payload: dict) -> str:
 <script>
 let DATA = {data_json};
 let cams = DATA.cams || [];
+let groupCams = {{ [String(DATA.active_group || 2)]: cams }};
 let N_WP = DATA.n_wp;
 let STEP = DATA.step;
 let ACTIVE_GROUP = DATA.active_group || 2;
@@ -994,6 +1033,7 @@ let lastPivotIdx = 0;
 let selectedAnchorIdx = -1;
 let selectedActivationPointIdx = 0;
 let drawMode = false;
+let addCameraMode = false;
 let lastMeshEye = null;
 let meshFetchTimer = null;
 let manualWheelFov = false;
@@ -1303,8 +1343,23 @@ function draw() {{
     }}
   }}
 
+  const activeGroupVisible = document.getElementById(`chkG${{ACTIVE_GROUP}}`).checked;
+  const activeNames = new Set(cams.map(c => c.name));
+  const groupColors = {{ 1: "#f85149", 2: "#3fb950", 3: "#58a6ff", 4: "#bc8cff" }};
+  for (let group = 1; group <= 4; group++) {{
+    if (group === ACTIVE_GROUP || !document.getElementById(`chkG${{group}}`).checked) continue;
+    for (const c of (groupCams[String(group)] || [])) {{
+      if (activeGroupVisible && activeNames.has(c.name)) continue;
+      const [sx, sz] = w2s(c.pos[0], c.pos[2]);
+      if (sx < -8 || sx > w + 8 || sz < -8 || sz > h + 8) continue;
+      ctx.fillStyle = groupColors[group];
+      ctx.beginPath(); ctx.arc(sx, sz, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#0b0e12"; ctx.lineWidth = 1; ctx.stroke();
+    }}
+  }}
+
   const showAct = document.getElementById("chkAct").checked;
-  for (const c of cams) {{
+  for (const c of (activeGroupVisible ? cams : [])) {{
     const [cx, cz] = w2s(c.pos[0], c.pos[2]);
     const points = getActivationPoints(c);
     const isSel = c.idx === selectedIdx;
@@ -1382,6 +1437,40 @@ function draw() {{
 // Map Pan, Zoom, Click-to-Select & Flightpath Drawing
 let draggingMap = false, dragAnchorIdx = -1, dragActivation = null, dragX = 0, dragY = 0, movedMap = false;
 
+async function loadGroupOverlay(group, force = false) {{
+  const key = String(group);
+  if (!force && Object.prototype.hasOwnProperty.call(groupCams, key)) return groupCams[key];
+  if (location.protocol === "file:") return [];
+  const r = await fetch(`/api/group-cameras?group=${{group}}`);
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `Could not load Group ${{group}} cameras`);
+  groupCams[key] = data.cams || [];
+  return groupCams[key];
+}}
+
+function loadVisibleGroupOverlays(force = false) {{
+  const visible = [];
+  for (let group = 1; group <= 4; group++) {{
+    if (document.getElementById(`chkG${{group}}`).checked) {{
+      visible.push(loadGroupOverlay(group, force));
+    }}
+  }}
+  Promise.all(visible).then(() => draw()).catch(err => {{
+    document.getElementById("mapLegend").textContent = `Group overlay error: ${{err.message}}`;
+  }});
+}}
+
+document.querySelectorAll(".overlay-bar input[id^='chkG']").forEach(chk => chk.addEventListener("change", () => {{
+  const group = parseInt(chk.id.slice(-1), 10);
+  if (chk.checked) {{
+    loadGroupOverlay(group).then(() => draw()).catch(err => {{
+      document.getElementById("mapLegend").textContent = `Group overlay error: ${{err.message}}`;
+    }});
+  }} else {{
+    draw();
+  }}
+}}));
+
 async function fetchGroundY(wx, wz, refY) {{
   if (location.protocol !== "file:") {{
     try {{
@@ -1453,7 +1542,7 @@ canvas.addEventListener("mousedown", e => {{
   const c = cams[selectedIdx];
   dragAnchorIdx = -1;
   dragActivation = null;
-  if (!drawMode && c) {{
+  if (!drawMode && !addCameraMode && c) {{
     const points = getActivationPoints(c);
     for (let i = 0; i < points.length; i++) {{
       const point = points[i];
@@ -1527,6 +1616,14 @@ window.addEventListener("mouseup", async e => {{
     pt[1] = Number((gy + hOff).toFixed(3));
     dragAnchorIdx = -1;
     syncCamFlightpath(c);
+    return;
+  }}
+  if (addCameraMode && draggingMap && !movedMap) {{
+    const rect = canvas.getBoundingClientRect();
+    const [wx, wz] = s2w(e.clientX - rect.left, e.clientY - rect.top);
+    toggleAddCameraMode(false);
+    await createCameraAt(wx, wz);
+    draggingMap = false;
     return;
   }}
   if (draggingMap && !movedMap) {{
@@ -2201,9 +2298,17 @@ function queueOverride(c) {{
   const fovVal = parseFloat(document.getElementById("ovFov").value) || c.fov;
   const minFovVal = parseFloat(document.getElementById("ovMinFov").value) || c.min_fov || 5.0;
   const maxZoomVal = parseFloat(document.getElementById("ovMaxZoom").value);
+  const clipFarVal = parseFloat(document.getElementById("ovClipFar").value);
+  if (!Number.isFinite(clipFarVal) || clipFarVal < 100 || clipFarVal > 1000000) {{
+    document.getElementById("ovClipFar").setCustomValidity("Enter a distance between 100 and 1,000,000 meters.");
+    document.getElementById("ovClipFar").reportValidity();
+    return;
+  }}
+  document.getElementById("ovClipFar").setCustomValidity("");
   c.fov = fovVal;
   c.min_fov = minFovVal;
   c.max_zoom = Number.isNaN(maxZoomVal) ? (c.max_zoom ?? 0.10) : maxZoomVal;
+  c.clip_far = clipFarVal;
   c.flags1 = flags1Val;
   c.type = document.getElementById("ovType").value;
   const ov = {{
@@ -2213,6 +2318,7 @@ function queueOverride(c) {{
     fov: fovVal,
     min_fov: minFovVal,
     max_zoom: c.max_zoom,
+    clip_far: clipFarVal,
     type: c.type,
     flags1: flags1Val,
     groups_mask: c.groups_mask || (1 << (ACTIVE_GROUP - 1)),
@@ -2264,7 +2370,7 @@ function renderList() {{
     const isMulti = selectedIdxs.has(c.idx) && !isPrim;
     const motionF = c.flags1 & ~3;
     return `
-    <div class="item ${{isPrim ? 'sel' : (isMulti ? 'multi-sel' : '')}} ${{isDel ? 'is-del' : ''}}" onclick="handleCamClick(${{c.idx}}, event, true)">
+    <div class="item ${{isPrim ? 'sel' : (isMulti ? 'multi-sel' : '')}} ${{isDel ? 'is-del' : ''}}" data-camera-idx="${{c.idx}}" tabindex="${{isPrim ? 0 : -1}}" onclick="handleSidebarCamClick(${{c.idx}}, event)" onkeydown="handleSidebarCamKeydown(${{c.idx}}, event)">
       <div class="top">
         <span>${{c.name}} <span style="color:#8b949e;font-weight:400;">km ${{c.km.toFixed(2)}}</span></span>
         <span>
@@ -2322,6 +2428,46 @@ function handleCamClick(idx, ev = null, doFocus = true) {{
   }}
 }}
 window.handleCamClick = handleCamClick;
+
+function focusCameraRow(idx) {{
+  const row = document.querySelector(`#camList .item[data-camera-idx="${{idx}}"]`);
+  if (row) row.focus();
+}}
+
+function handleSidebarCamClick(idx, ev) {{
+  handleCamClick(idx, ev, true);
+  focusCameraRow(idx);
+}}
+
+function handleSidebarCamKeydown(idx, ev) {{
+  if (ev.key === "Enter" || ev.key === " ") {{
+    ev.preventDefault();
+    handleCamClick(idx, ev, true);
+    focusCameraRow(idx);
+    return;
+  }}
+  if (!ev.shiftKey || (ev.key !== "ArrowUp" && ev.key !== "ArrowDown")) return;
+  const rows = getFilteredRows().map(c => c.idx);
+  const currentPos = rows.indexOf(idx);
+  if (currentPos < 0 || !rows.length) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+
+  let anchorPos = rows.indexOf(lastPivotIdx);
+  if (anchorPos < 0) {{
+    lastPivotIdx = idx;
+    anchorPos = currentPos;
+  }}
+  const nextPos = Math.max(0, Math.min(rows.length - 1, currentPos + (ev.key === "ArrowDown" ? 1 : -1)));
+  if (nextPos === currentPos) return;
+
+  const lo = Math.min(anchorPos, nextPos);
+  const hi = Math.max(anchorPos, nextPos);
+  selectedIdxs = new Set(rows.slice(lo, hi + 1));
+  const nextIdx = rows[nextPos];
+  selectCam(nextIdx, false, true);
+  focusCameraRow(nextIdx);
+}}
 
 function renderBulkInspector() {{
   const selCams = [...selectedIdxs].map(i => cams[i]).filter(Boolean);
@@ -2399,6 +2545,7 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   document.getElementById("ovFov").value = ov.fov ?? c.fov;
   document.getElementById("ovMinFov").value = ov.min_fov ?? c.min_fov ?? 5.0;
   document.getElementById("ovMaxZoom").value = ov.max_zoom ?? c.max_zoom ?? 0.10;
+  document.getElementById("ovClipFar").value = ov.clip_far ?? c.clip_far ?? 10000;
   document.getElementById("ovType").value = ov.type ?? c.type;
   document.getElementById("ovFlags").value = String(f1 & ~3);
   document.getElementById("ovAutoZoom").checked = Boolean(f1 & 1);
@@ -2464,6 +2611,12 @@ document.getElementById("btnSelVisible").addEventListener("click", () => {{
   if (!rows.length) return;
   selectedIdxs = new Set(rows.map(r => r.idx));
   selectCam(rows[0].idx, false, true);
+}});
+document.getElementById("btnSelectAll").addEventListener("click", () => {{
+  if (!cams.length) return;
+  selectedIdxs = new Set(cams.map(c => c.idx));
+  lastPivotIdx = cams[0].idx;
+  selectCam(cams[0].idx, false, true);
 }});
 document.getElementById("btnClearSel").addEventListener("click", () => {{
   if (cams.length) selectCam(selectedIdx >= 0 && selectedIdx < cams.length ? selectedIdx : 0, false, false);
@@ -2562,6 +2715,7 @@ document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", asyn
   ACTIVE_GROUP = st.active_group;
   GROUP_COUNTS = st.group_counts;
   cams = st.cams || [];
+  groupCams[String(g)] = cams;
   refreshHeaderAndSummary();
   selectCam(0, true);
 }}));
@@ -2578,18 +2732,18 @@ function presetDefaultsJS(preset, lenM) {{
   const L = Math.max(200, lenM || 2000);
   if (preset === "helicam") {{
     const sp = L < 1600 ? Math.max(220, L / 3) : Math.min(750, Math.max(260, L / Math.max(3, Math.round(L / 650))));
-    return {{ label: "Helicam", count: Math.max(2, Math.round(L / sp)), spacing: Math.round(sp), eye: 35.0, staticR: 0, zoomR: 1.0, fpR: 1.0, fpStyle: "crane", heliR: 1.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
+    return {{ label: "Helicam", count: Math.max(2, Math.round(L / sp)), spacing: Math.round(sp), eye: 35.0, staticR: 0, zoomR: 1.0, fpR: 1.0, fpStyle: "crane", heliR: 1.0, heliAlt: 35, heliOff: 24, heliZoom: true, clipFar: DATA.gen_params?.clip_far ?? 10000 }};
   }}
   if (preset === "tv") {{
     const sp = L < 1600 ? Math.max(90, L / 8) : Math.min(340, Math.max(160, L / Math.max(6, Math.round(L / 280))));
-    return {{ label: "TV Cameras", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.18, zoomR: 0.50, fpR: 0.10, fpStyle: "crane", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
+    return {{ label: "TV Cameras", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.18, zoomR: 0.50, fpR: 0.10, fpStyle: "crane", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true, clipFar: DATA.gen_params?.clip_far ?? 10000 }};
   }}
   if (preset === "tv_helicam") {{
     const sp = L < 1600 ? Math.max(90, L / 8) : Math.min(340, Math.max(160, L / Math.max(6, Math.round(L / 280))));
-    return {{ label: "TV + Helicam", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.16, zoomR: 0.50, fpR: 0.08, fpStyle: "crane", heliR: 0.30, heliAlt: 35, heliOff: 24, heliZoom: true }};
+    return {{ label: "TV + Helicam", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 6.5, staticR: 0.16, zoomR: 0.50, fpR: 0.08, fpStyle: "crane", heliR: 0.30, heliAlt: 35, heliOff: 24, heliZoom: true, clipFar: DATA.gen_params?.clip_far ?? 10000 }};
   }}
   const sp = L < 1600 ? Math.max(85, L / 8) : Math.min(260, Math.max(120, L / Math.max(6, Math.round(L / 240))));
-  return {{ label: "Spectator Eye-Level", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 1.8, staticR: 0.13, zoomR: 0.0, fpR: 0.10, fpStyle: "dolly", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true }};
+  return {{ label: "Spectator Eye-Level", count: Math.max(4, Math.round(L / sp)), spacing: Math.round(sp), eye: 1.8, staticR: 0.13, zoomR: 0.0, fpR: 0.10, fpStyle: "dolly", heliR: 0.0, heliAlt: 35, heliOff: 24, heliZoom: true, clipFar: DATA.gen_params?.clip_far ?? 10000 }};
 }}
 
 function estimateSelectedSpanM() {{
@@ -2632,6 +2786,7 @@ function applyWizPresetDefaults(preset) {{
   document.getElementById("wzHeliOff").value = d.heliOff;
   document.getElementById("wzHeliZoom").checked = d.heliZoom;
   document.getElementById("wzPathMode").value = DATA.gen_params?.path_move_mode || "chase";
+  document.getElementById("wzClipFar").value = d.clipFar;
   syncWizVisibility();
 }}
 
@@ -2664,6 +2819,7 @@ function renderWizSummary() {{
     <div><span>Elevation</span><b>${{wizPreset === "helicam" ? `${{hAlt}} m aerial` : `${{eye}} m`}}${{wizPreset === "tv_helicam" ? ` + ${{hAlt}} m heli` : ""}}</b></div>
     <div><span>Static / Auto-Zoom</span><b>${{wizPreset === "helicam" ? `Helicam Zoom: ${{document.getElementById("wzHeliZoom").checked ? "Light" : "Off"}}` : `${{Math.round(stR*100)}}% Static · ${{Math.round(zoomR*100)}}% Zoom`}}</b></div>
     <div><span>Motion / Helicam Mix</span><b>${{wizPreset === "helicam" ? "100% Helicam Passes" : (wizPreset === "tv_helicam" ? `~${{Math.round(hR*100)}}% Helicam` : `${{document.getElementById("wzFpStyle").value}} (${{Math.round((parseFloat(document.getElementById("wzFpRatio").value)||0)*100)}}%)`)}} · ${{document.getElementById("wzPathMode").value}}</b></div>
+    <div><span>Distance Culling</span><b>${{parseFloat(document.getElementById("wzClipFar").value)}} m</b></div>
   `;
 }}
 
@@ -2779,6 +2935,7 @@ async function runWizardGenerate() {{
     heli_offset: parseFloat(document.getElementById("wzHeliOff").value),
     heli_auto_zoom: document.getElementById("wzHeliZoom").checked,
     path_move_mode: document.getElementById("wzPathMode").value,
+    clip_far: parseFloat(document.getElementById("wzClipFar").value),
   }};
   try {{
     const r = await fetch("/api/regenerate", {{
@@ -2798,6 +2955,7 @@ async function runWizardGenerate() {{
     GROUP_COUNTS = st.group_counts || GROUP_COUNTS;
     DATA.gen_params = st.gen_params || DATA.gen_params;
     cams = st.cams || [];
+    groupCams[String(ACTIVE_GROUP)] = cams;
     regenHighlight = new Set(st.regenerated_names || []);
     document.getElementById("regenModal").classList.remove("open");
     refreshHeaderAndSummary();
@@ -2858,6 +3016,11 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
     return;
   }}
   const aud = res.audit || {{}};
+  groupCams[String(ACTIVE_GROUP)] = cams;
+  for (let group = 1; group <= 4; group++) {{
+    if (group !== ACTIVE_GROUP) delete groupCams[String(group)];
+  }}
+  loadVisibleGroupOverlays(true);
   const cLine = aud.lines?.center || {{}};
   document.getElementById("ovCount").innerHTML =
     `<span style="color:#3fb950;">Saved (${{res.mode}}): ${{res.saved_path}}</span><br>` +
@@ -2865,6 +3028,7 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
 }});
 
 function setDrawMode(on) {{
+  if (on && addCameraMode) toggleAddCameraMode(false);
   drawMode = on;
   canvas.classList.toggle("draw-mode", on);
   document.getElementById("btnDrawPath").classList.toggle("active", on);
@@ -2872,6 +3036,61 @@ function setDrawMode(on) {{
   draw();
 }}
 
+function toggleAddCameraMode(on) {{
+  addCameraMode = on;
+  if (on) {{
+    drawMode = false;
+    canvas.classList.remove("draw-mode");
+    document.getElementById("btnDrawPath").classList.remove("active");
+    document.getElementById("btnToggleDraw2").classList.remove("active");
+  }}
+  canvas.classList.toggle("add-camera-mode", on);
+  document.getElementById("btnAddCamera").classList.toggle("active", on);
+  document.getElementById("mapLegend").textContent = on
+    ? "Click the track map to place the new camera · click + New Camera again to cancel"
+    : "Wheel: Zoom · Drag: Pan · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking";
+}}
+
+async function createCameraAt(wx, wz) {{
+  if (!DATA.loaded || !DATA.track_wp_xyz?.length) return;
+  const actWp = nearestWp(wx, wz);
+  const road = wpPoint(actWp);
+  const height = Math.max(0.5, Math.min(120, Number(DATA.gen_params?.eye_height) || 1.8));
+  const groundY = await fetchGroundY(wx, wz, road[1]);
+  const position = [Number(wx.toFixed(3)), Number((groundY + height).toFixed(3)), Number(wz.toFixed(3))];
+  const aim = [road[0], road[1] + 0.85, road[2]];
+  let suffix = cams.length + 1;
+  let name = `CUSTOM_G${{ACTIVE_GROUP}}_${{String(suffix).padStart(3, "0")}}`;
+  while (cams.some(c => c.name === name)) {{
+    suffix += 1;
+    name = `CUSTOM_G${{ACTIVE_GROUP}}_${{String(suffix).padStart(3, "0")}}`;
+  }}
+  const act = [road[0], road[1], road[2]];
+  const newCam = {{
+    idx: cams.length, name, type: "TrackingCam", group: ACTIVE_GROUP,
+    groups_mask: 1 << (ACTIVE_GROUP - 1), pos: position, aim, act, rad: 14,
+    act_wp: actWp, seg_s: actWp, seg_e: actWp,
+    activation_points: [{{ act: [...act], rad: 14, act_wp: actWp }}],
+    km: Number(((DATA.track_s[actWp] || 0) / 1000).toFixed(3)),
+    fov: 34, fov_min: 34, min_fov: 5, max_zoom: 0.1,
+    clip_far: Number(DATA.gen_params?.clip_far ?? 10000), flags1: 0,
+    clip_near: 1.05,
+    tier: "custom", dy_g: height, dy_r: Number((position[1] - road[1]).toFixed(2)),
+    h_dist: Number(Math.hypot(position[0] - road[0], position[2] - road[2]).toFixed(2)),
+    vis_m: 100, hp_clr: 99, is_hp: false, is_vil: false, fol_hits: 0,
+    mov_rate: 0, anchors: [], ctrl_pts: [],
+  }};
+  cams.push(newCam);
+  groupCams[String(ACTIVE_GROUP)] = cams;
+  updateActivationSegments();
+  refreshHeaderAndSummary();
+  selectCam(cams.length - 1, false);
+  document.getElementById("ovCount").textContent = "Camera added — click Apply & Save .CAM to write it";
+}}
+
+document.getElementById("btnAddCamera").addEventListener("click", () => {{
+  if (DATA.loaded) toggleAddCameraMode(!addCameraMode);
+}});
 document.getElementById("btnDrawPath").addEventListener("click", () => setDrawMode(!drawMode));
 document.getElementById("btnToggleDraw2").addEventListener("click", () => setDrawMode(!drawMode));
 document.getElementById("btnClearPath").addEventListener("click", () => {{
@@ -2910,6 +3129,8 @@ document.getElementById("btnNewFpCam").addEventListener("click", () => {{
     fov_min: 34.0,
     min_fov: 5.0,
     max_zoom: 0.10,
+    clip_far: Number(DATA.gen_params?.clip_far ?? 10000),
+    clip_near: 1.05,
     flags1: 0,
     tier: "flightpath",
     dy_g: 2.0,
@@ -3311,6 +3532,7 @@ function hydrateTrackPayload(payload) {{
   N_WP = payload.n_wp || 0;
   STEP = payload.step || 1;
   ACTIVE_GROUP = payload.active_group || 2;
+  groupCams = {{ [String(ACTIVE_GROUP)]: cams }};
   GROUP_COUNTS = payload.group_counts || {{ "1": 0, "2": cams.length, "3": 0, "4": 0 }};
   Object.keys(overrides).forEach(k => delete overrides[k]);
   undoStack.length = 0;
@@ -3323,11 +3545,13 @@ function hydrateTrackPayload(payload) {{
   selectedIdxs = cams.length ? new Set([0]) : new Set();
   selectedAnchorIdx = -1;
   setFreeLook(false);
+  toggleAddCameraMode(false);
   BOUNDS = computeBounds();
   document.getElementById("ovCount").textContent = "0 overrides queued";
   refreshHeaderAndSummary();
   fitLap();
   selectCam(0, false);
+  loadVisibleGroupOverlays();
   if (cams.length === 0) {{
     openRegenWizard("full");
   }}
@@ -3373,6 +3597,7 @@ refreshHeaderAndSummary();
 resize();
 fitLap();
 selectCam(0, false);
+loadVisibleGroupOverlays();
 if (!DATA.loaded && location.protocol !== "file:") {{
   openTrackPickerModal();
 }}
@@ -3651,6 +3876,7 @@ class ViewerSession:
                     "heli_offset": 24.0,
                     "heli_auto_zoom": True,
                     "path_move_mode": "chase",
+                    "clip_far": 10000.0,
                 }
                 self.group_counts = self._compute_group_counts()
 
@@ -3689,6 +3915,12 @@ class ViewerSession:
                 "group_counts": self.group_counts,
                 "cams": cams,
             }
+
+    def get_group_cameras(self, group: int) -> dict:
+        if group not in (1, 2, 3, 4):
+            raise ValueError(f"Invalid camera group: {group}")
+        with self.lock:
+            return {"group": group, "cams": self._load_group_if_needed(group)}
 
     def _record_to_placed(self, r: dict, group: int, ov: dict | None = None) -> Any:
         from rf2camtool import cam_gen
@@ -3736,6 +3968,19 @@ class ViewerSession:
         max_zoom = float(ov.get("max_zoom") if "max_zoom" in ov else r.get("max_zoom", 0.10))
         flags1 = int(ov.get("flags1") if "flags1" in ov else r.get("flags1", 0))
         gmask = int(ov.get("groups_mask") if "groups_mask" in ov else r.get("groups_mask", 1 << (group - 1)))
+        tier = str(r.get("tier", "bank"))
+        dy_road = float(r.get("dy_r", r.get("dy_g", 1.8)))
+        clip_far_raw = ov.get("clip_far") if "clip_far" in ov else r.get("clip_far")
+        clip_far = cam_gen.validate_clip_far(
+            clip_far_raw if clip_far_raw is not None else cam_gen.default_clip_far(ctype, flags1, tier, dy_road)
+        )
+        clip_near = cam_gen.validate_clip_near(float(
+            ov.get("clip_near")
+            if "clip_near" in ov
+            else r.get("clip_near", cam_gen.default_clip_near(ctype, flags1, tier, dy_road))
+        ))
+        if clip_far <= clip_near:
+            raise ValueError("Camera far clipping distance must be greater than its near clipping distance.")
 
         r_min = float(min(max(self.track.width[awp, 2], self.track.width[awp, 3]), max(self.track.width[awp, 0], self.track.width[awp, 1]) + 2.5)) + 2.5
         d_other = cam_gen.compute_nonlocal_clearance(act_p, awp, self.track, local_arc_guard=35.0)
@@ -3757,7 +4002,7 @@ class ViewerSession:
             fov_max=fov,
             flags1=flags1,
             tracking_rate=18.0,
-            tier="flightpath" if (ctrl_pts and r.get("tier") != "helicam") else str(r.get("tier", "bank")),
+            tier="flightpath" if (ctrl_pts and tier != "helicam") else tier,
             dy_ground=float(r.get("dy_g", 1.8)),
             dy_road=float(pos[1] - self.track.pts[awp, 1]),
             horiz_dist=float(math.hypot(pos[0] - self.track.pts[awp, 0], pos[2] - self.track.pts[awp, 2])),
@@ -3772,6 +4017,8 @@ class ViewerSession:
             min_fov=min_fov,
             max_zoom_factor=max_zoom,
             activation_points=activation_points,
+            clip_near=clip_near,
+            clip_far=clip_far,
         )
 
     def regenerate(self, params: dict) -> dict:
@@ -3796,6 +4043,7 @@ class ViewerSession:
             heli_off = float(params["heli_offset"]) if "heli_offset" in params and params["heli_offset"] is not None else float(defs["heli_offset"])
             heli_zoom = bool(params["heli_auto_zoom"]) if "heli_auto_zoom" in params and params["heli_auto_zoom"] is not None else bool(defs["heli_auto_zoom"])
             path_mode = str(params.get("path_move_mode") or defs.get("path_move_mode", "chase"))
+            clip_far = cam_gen.validate_clip_far(params.get("clip_far", self.gen_params.get("clip_far", 10000.0)))
 
             tc_raw = params.get("target_count")
             sp_raw = params.get("spacing")
@@ -3844,6 +4092,7 @@ class ViewerSession:
                         heli_offset=heli_off,
                         heli_auto_zoom=heli_zoom,
                         path_move_mode=path_mode,
+                        clip_far=clip_far,
                         cand_cache_dir=cand_cache_dir,
                         progress_cb=_on_prog,
                     )
@@ -3867,6 +4116,7 @@ class ViewerSession:
                         heli_offset=heli_off,
                         heli_auto_zoom=heli_zoom,
                         path_move_mode=path_mode,
+                        clip_far=clip_far,
                         cand_cache_dir=cand_cache_dir,
                         progress_cb=_on_prog,
                     )
@@ -3999,6 +4249,15 @@ def create_viewer_server(
 
             if parsed.path == "/api/progress":
                 self._send_json(dict(active_session.progress))
+                return
+
+            if parsed.path == "/api/group-cameras":
+                qs = parse_qs(parsed.query)
+                try:
+                    group = int(qs["group"][0])
+                    self._send_json(active_session.get_group_cameras(group))
+                except (KeyError, ValueError) as exc:
+                    self._send_json({"error": str(exc) or "Invalid camera group."}, HTTPStatus.BAD_REQUEST)
                 return
 
             if parsed.path == "/api/tracks":

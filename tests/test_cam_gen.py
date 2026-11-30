@@ -309,6 +309,7 @@ StaticCam=CAM_G2
                     f"""TrackingCam={name}
 {{
   Fov=(36.0, 30.0)
+  ClipPlanes=(1.050000, 8765.000000)
   Flags1=(0)
   Position=({rf2_vector(track.pts[wps[0]] + np.array([10.0, 5.0, 10.0]))})
   Orientation=(0.0, 0.0, 0.0)
@@ -325,6 +326,8 @@ StaticCam=CAM_G2
             self.assertEqual(len(parsed), 2)
             self.assertEqual([len(cam.activation_points) for cam in parsed], [2, 1])
             self.assertEqual([point.radius for point in parsed[0].activation_points], radii[:2])
+            self.assertEqual(parsed[0].clip_near, 1.05)
+            self.assertEqual(parsed[0].clip_far, 8765.0)
             records = rf2_cam_viewer.serialize_placed_cams([vars(cam) for cam in parsed], track)
             repeated_record = next(record for record in records if record["name"] == "CAM_REPEAT")
             self.assertEqual([point["rad"] for point in repeated_record["activation_points"]], radii[:2])
@@ -343,6 +346,7 @@ StaticCam=CAM_G2
             repeated = next(cam for cam in reloaded if cam.name == "CAM_REPEAT")
             self.assertEqual(len(repeated.activation_points), 2)
             self.assertEqual([point.radius for point in repeated.activation_points], radii[:2])
+            self.assertEqual(repeated.clip_far, 8765.0)
 
             anchors = sorted(point_wps)
             current_s = float(track.s[anchors[0]])
@@ -512,6 +516,19 @@ StaticCam=CAM_G2
             self.assertIn("setFreeLook(false)", html_txt)
             self.assertIn('id="ovActPoint"', html_txt)
             self.assertIn('id="ovActRadius"', html_txt)
+            self.assertIn('id="ovClipFar"', html_txt)
+            self.assertIn('id="wzClipFar"', html_txt)
+            self.assertIn('id="btnAddCamera"', html_txt)
+            self.assertIn('id="btnSelectAll"', html_txt)
+            self.assertIn('document.getElementById("btnSelectAll").addEventListener', html_txt)
+            self.assertIn("selectedIdxs = new Set(cams.map(c => c.idx))", html_txt)
+            self.assertIn("function handleSidebarCamKeydown", html_txt)
+            self.assertIn('ev.key !== "ArrowUp" && ev.key !== "ArrowDown"', html_txt)
+            self.assertIn("selectedIdxs = new Set(rows.slice(lo, hi + 1))", html_txt)
+            self.assertIn('tabindex="${isPrim ? 0 : -1}"', html_txt)
+            self.assertIn('id="chkG4"', html_txt)
+            self.assertIn("/api/group-cameras", html_txt)
+            self.assertIn("function createCameraAt", html_txt)
             self.assertIn("function updateActivationSegments()", html_txt)
             self.assertIn("function moveActivationPoint", html_txt)
             self.assertIn("track_wp_xyz", html_txt)
@@ -546,6 +563,11 @@ StaticCam=CAM_G2
                 st = json.loads(conn.getresponse().read())
                 self.assertEqual(st["active_group"], 2)
 
+                conn.request("GET", "/api/group-cameras?group=2")
+                g_res = conn.getresponse()
+                self.assertEqual(g_res.status, 200)
+                self.assertEqual(json.loads(g_res.read())["group"], 2)
+
                 conn.request("GET", "/api/mesh?x=-66&y=2&z=120&r=120&trees=1")
                 m_res = conn.getresponse()
                 self.assertEqual(m_res.status, 200)
@@ -561,6 +583,7 @@ StaticCam=CAM_G2
                 # Test /api/apply with multi-group sharing (Groups=3) + custom flightpath anchors
                 cams_edit = st["cams"]
                 cams_edit[0]["groups_mask"] = 3
+                cams_edit[0]["clip_far"] = 9876.5
                 cams_edit[0]["anchors"] = [[-72.0, 2.0, 20.0], [-72.0, 3.0, 40.0], [-72.0, 2.0, 60.0]]
                 body = json.dumps({"group": 2, "cameras": cams_edit, "overrides": {}}).encode("utf-8")
                 conn.request("POST", "/api/apply", body=body, headers={"Content-Type": "application/json"})
@@ -569,6 +592,13 @@ StaticCam=CAM_G2
                 cam_out_txt = layout.default_out_cam.read_text(encoding="latin-1")
                 self.assertIn("Groups=3", cam_out_txt)
                 self.assertIn("MovementPath", cam_out_txt)
+                self.assertIn("9876.500000", cam_out_txt)
+
+                conn.request("GET", "/api/group-cameras?group=1")
+                g1_data = json.loads(conn.getresponse().read())
+                self.assertTrue(any(c["groups_mask"] == 3 for c in g1_data["cams"]))
+                conn.request("GET", "/api/state")
+                self.assertEqual(json.loads(conn.getresponse().read())["active_group"], 2)
 
                 # The activation belongs to the nearest-point segment bounded by route midpoints.
                 reloaded_g2 = rf2_cam_gen.parse_cam_group_to_placed(layout.default_out_cam, track, 2, geom=geom)
@@ -762,9 +792,11 @@ StaticCam=CAM_G2
 
             # 1. TV preset: elevated cranes + Auto-Zoom Flags1 bit 0 + MinimumFOV/MaximumZoomFactor round-trip
             tv_cams, tv_params = rf2_cam_gen.generate_preset_group(
-                track, geom, np.empty((0, 3)), village, preset="tv", target_group=2, target_count=8
+                track, geom, np.empty((0, 3)), village, preset="tv", target_group=2, target_count=8, clip_far=12345
             )
             self.assertEqual(tv_params["preset"], "tv")
+            self.assertEqual(tv_params["clip_far"], 12345)
+            self.assertTrue(all(c.clip_far == 12345 for c in tv_cams))
             self.assertGreaterEqual(len(tv_cams), 6)
             self.assertTrue(any((c.flags1 & 1) != 0 for c in tv_cams))
             self.assertGreaterEqual(float(np.median([c.dy_road for c in tv_cams])), 4.0)
@@ -773,8 +805,10 @@ StaticCam=CAM_G2
             tv_txt = tv_cam_path.read_text(encoding="latin-1")
             self.assertIn("MinimumFOV=", tv_txt)
             self.assertIn("MaximumZoomFactor=", tv_txt)
+            self.assertIn("12345.000000", tv_txt)
             reloaded = rf2_cam_gen.parse_cam_group_to_placed(tv_cam_path, track, 2, geom=geom)
             self.assertEqual(len(reloaded), len(tv_cams))
+            self.assertTrue(all(c.clip_far == 12345 for c in reloaded))
             self.assertTrue(any((c.flags1 & 1) != 0 and c.min_fov != 5.0 for c in reloaded))
             audit_tv = rf2_cam_gen.audit_cam_group(tv_cam_path, track, 2, geom=geom)
             self.assertIn("activation_radius_warning_count", audit_tv)

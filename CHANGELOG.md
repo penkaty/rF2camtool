@@ -9,6 +9,8 @@ All notable changes to `rF2camtool` are documented in this file. The project rem
 
 ### Added
 - **Activation-Point Studio Editing:** Select and edit each activation point's AIW waypoint and radius in the Inspector, drag points to snap to AIW waypoints on the 2D map, and resize their radii by dragging the displayed rings.
+- **Distance Culling & Camera Placement:** Configure generated camera far clipping, edit it per camera, toggle map visibility for all four groups, and add cameras by clicking the track map.
+- **Dataset Selection & Keyboard Range Selection:** Select all cameras in the active group regardless of list filters, or extend a contiguous sidebar selection with `Shift+ArrowUp/Down`; existing `Ctrl+Click` and `Shift+Click` selection remain available.
 
 ## [0.3.0] - 2026-11-29
 
