@@ -402,7 +402,7 @@ def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
     return records
 
 
-def empty_studio_payload(active_group: int = 2) -> dict:
+def empty_studio_payload(active_group: int = 1) -> dict:
     """Return an empty studio payload used when launching without a track pre-loaded."""
     return {
         "loaded": False,
@@ -442,6 +442,7 @@ def empty_studio_payload(active_group: int = 2) -> dict:
         "has_draft": False,
         "draft_saved_at": "",
         "draft_groups": [],
+        "draft_meta_by_group": {},
     }
 
 
@@ -455,7 +456,7 @@ def write_html_review(
     track_name: str = "rFactor 2 Track",
     track_slug: str = "track",
     source_kind: str = "loose",
-    active_group: int = 2,
+    active_group: int = 1,
     group_counts: dict[int, int] | None = None,
     out_cam_path: str = "",
     gen_params: dict | None = None,
@@ -467,7 +468,9 @@ def write_html_review(
     pts_sub = track.pts[::step]
     hp_sub = track.is_hairpin[::step]
     cam_records = serialize_placed_cams(placed, track)
-    g_counts = group_counts or {1: 0, 2: len(cam_records), 3: 0, 4: 0}
+    g_counts = group_counts or {
+        g: (len(cam_records) if g == int(active_group) else 0) for g in (1, 2, 3, 4)
+    }
     gp = gen_params or {
         "target_count": max(6, len(cam_records)),
         "spacing": round(float(track.total_len) / max(1, len(cam_records)), 1),
@@ -503,6 +506,7 @@ def write_html_review(
         "has_draft": False,
         "draft_saved_at": "",
         "draft_groups": [],
+        "draft_meta_by_group": {},
     }
     html = render_studio_html(payload)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -512,6 +516,18 @@ def write_html_review(
 def render_studio_html(payload: dict) -> str:
     """Render the self-contained interactive camera studio HTML from a studio payload dict."""
     track_name = str(payload.get("display_name") or "rF2 Camera Studio")
+    init_group = int(payload.get("active_group") or 1)
+    if init_group not in (1, 2, 3, 4):
+        init_group = 1
+    g_counts = payload.get("group_counts") or {}
+    gbtn_html = "\n      ".join(
+        f'<button class="gbtn{" active" if g == init_group else ""}" data-g="{g}">G{g} ({int(g_counts.get(str(g), 0))})</button>'
+        for g in (1, 2, 3, 4)
+    )
+    wiz_gbtn_html = "\n            ".join(
+        f'<button class="btn wiz-gbtn{" active" if g == init_group else ""}" data-g="{g}">Group {g}</button>'
+        for g in (1, 2, 3, 4)
+    )
     data_json = json.dumps(payload, separators=(",", ":"))
 
     html = f"""<!doctype html>
@@ -654,7 +670,7 @@ def render_studio_html(payload: dict) -> str:
   </div>
 </div>
 <div class="panel">
-  <div id="groupBanner" class="group-banner g2">
+  <div id="groupBanner" class="group-banner g{init_group}">
     <div class="gb-top">
       <span id="trackTitle" style="font-weight:700;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Loading...</span>
       <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
@@ -664,14 +680,11 @@ def render_studio_html(payload: dict) -> str:
       </div>
     </div>
     <div class="gb-top">
-      <span id="activeGroupBadge" class="gb-badge">ACTIVE: GROUP 2</span>
+      <span id="activeGroupBadge" class="gb-badge">ACTIVE: GROUP {init_group}</span>
       <span id="trackLenSpan" class="stats">0.0 km</span>
     </div>
     <div class="group-tabs">
-      <button class="gbtn" data-g="1">G1 (0)</button>
-      <button class="gbtn active" data-g="2">G2 (0)</button>
-      <button class="gbtn" data-g="3">G3 (0)</button>
-      <button class="gbtn" data-g="4">G4 (0)</button>
+      {gbtn_html}
     </div>
   </div>
   <div class="hdr">
@@ -874,6 +887,10 @@ def render_studio_html(payload: dict) -> str:
         </div>
         <div class="field"><label>Add Height dY (m)</label><input type="number" step="0.5" id="bkDy" value="0" /></div>
       </div>
+      <div class="row2">
+        <div class="field"><label>Distance Culling (m)</label><input type="number" step="100" min="100" max="1000000" id="bkClipFar" placeholder="(Keep)" /></div>
+        <div></div>
+      </div>
       <div style="display:flex;gap:6px;margin-top:4px;">
         <button class="btn btn-primary" id="btnApplyBulk" style="flex:1;">Apply Batch Edits</button>
         <button class="btn" id="btnBulkClearFp" style="color:#f85149;">Clear Flightpaths</button>
@@ -886,7 +903,8 @@ def render_studio_html(payload: dict) -> str:
       <button class="btn btn-primary" id="btnApplyCam" style="flex:1;">Apply &amp; Save .CAM</button>
     </div>
     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:5px;">
-      <button class="btn" id="btnDiscardDraft" style="display:none;color:#f85149;">Discard Saved Draft</button>
+      <button class="btn" id="btnDiscardDraft" style="display:none;color:#f85149;" title="Discard unsaved edits and saved draft for the currently selected group">Discard Group</button>
+      <button class="btn" id="btnDiscardAll" style="display:none;color:#f85149;" title="Discard all unsaved edits and saved drafts across every group (1-4)">Discard All</button>
       <button class="btn" id="btnDownloadOv" style="flex:1;">Export overrides.json</button>
     </div>
     <div id="ovCount" class="stats" style="margin-top:5px;">0 overrides queued</div>
@@ -957,10 +975,7 @@ def render_studio_html(payload: dict) -> str:
         <div id="wizGroupWrap" style="margin-bottom:10px;">
           <div style="font-size:11px;color:#8b949e;margin-bottom:4px;">Target Camera Group</div>
           <div id="wizGroupRow" class="group-tabs">
-            <button class="btn wiz-gbtn" data-g="1">Group 1</button>
-            <button class="btn wiz-gbtn active" data-g="2">Group 2</button>
-            <button class="btn wiz-gbtn" data-g="3">Group 3</button>
-            <button class="btn wiz-gbtn" data-g="4">Group 4</button>
+            {wiz_gbtn_html}
           </div>
         </div>
         <div style="font-size:11px;color:#8b949e;margin-bottom:6px;">Choose Camera Preset</div>
@@ -1046,27 +1061,47 @@ def render_studio_html(payload: dict) -> str:
 </div>
 
 <script>
+function buildDraftMetaFromPayload(payload, activeGroup) {{
+  const out = {{}};
+  const byGrp = payload?.draft_meta_by_group;
+  if (byGrp && typeof byGrp === "object") {{
+    for (const g of [1, 2, 3, 4]) {{
+      const k = String(g);
+      if (byGrp[k]) {{
+        out[k] = {{
+          has_draft: Boolean(byGrp[k].has_draft),
+          saved_at: byGrp[k].saved_at || "",
+        }};
+      }}
+    }}
+  }}
+  const actKey = String(activeGroup);
+  if (!out[actKey]) {{
+    out[actKey] = {{
+      has_draft: Boolean(payload?.has_draft),
+      saved_at: payload?.draft_saved_at || "",
+    }};
+  }}
+  return out;
+}}
+
 let DATA = {data_json};
 let cams = DATA.cams || [];
-let groupCams = {{ [String(DATA.active_group || 2)]: cams }};
 let N_WP = DATA.n_wp;
 let STEP = DATA.step;
-let ACTIVE_GROUP = DATA.active_group || 2;
-let GROUP_COUNTS = DATA.group_counts || {{ "1": 0, "2": cams.length, "3": 0, "4": 0 }};
+let ACTIVE_GROUP = DATA.active_group || 1;
+let groupCams = {{ [String(ACTIVE_GROUP)]: cams }};
+let GROUP_COUNTS = DATA.group_counts || {{ "1": cams.length, "2": 0, "3": 0, "4": 0 }};
 let overrides = {{ ...(DATA.overrides || {{}}) }};
 let historyByGroup = {{}};
-let draftMeta = {{
-  [String(ACTIVE_GROUP)]: {{
-    has_draft: Boolean(DATA.has_draft),
-    saved_at: DATA.draft_saved_at || "",
-  }},
-}};
+let draftMeta = buildDraftMetaFromPayload(DATA, ACTIVE_GROUP);
 const MAX_HISTORY_STEPS = 80;
 let filterMode = "all";
 let searchQ = "";
 let selectedIdx = 0;
 let selectedIdxs = new Set([0]);
 let lastPivotIdx = 0;
+let lastBulkSelKey = "";
 let selectedAnchorIdx = -1;
 let selectedActivationPointIdx = 0;
 let drawMode = false;
@@ -1201,6 +1236,11 @@ function commitHistory(label = "Edit", opts = {{}}) {{
   updateHistoryUI();
 }}
 
+function hasGroupUnsavedEdits(group = ACTIVE_GROUP) {{
+  const h = historyByGroup[String(group)];
+  return Boolean(h && h.stack.length > 0 && h.index !== h.savedIndex);
+}}
+
 function hasAnyUnsavedEdits() {{
   for (const key of Object.keys(historyByGroup)) {{
     const h = historyByGroup[key];
@@ -1209,8 +1249,55 @@ function hasAnyUnsavedEdits() {{
   return false;
 }}
 
+function syncActiveHistorySnapshot() {{
+  const hist = historyByGroup[String(ACTIVE_GROUP)];
+  if (hist && hist.index >= 0 && hist.stack.length) {{
+    const cur = hist.stack[hist.index];
+    hist.stack[hist.index] = buildHistorySnapshot(cur.label || "Edit", cur.coalesceKey);
+  }}
+}}
+
+function getDirtyGroupsList() {{
+  return [1, 2, 3, 4].filter(g => hasGroupUnsavedEdits(g));
+}}
+
+function getDraftGroupsList() {{
+  return [1, 2, 3, 4].filter(g => Boolean(draftMeta[String(g)]?.has_draft));
+}}
+
+function getGroupPayloadState(group) {{
+  if (group === ACTIVE_GROUP) {{
+    return {{
+      cameras: stripTransientRiskFromCams(cams),
+      overrides: cloneOverridesMap(overrides),
+    }};
+  }}
+  const h = historyByGroup[String(group)];
+  if (h && h.index >= 0 && h.stack[h.index]) {{
+    return {{
+      cameras: stripTransientRiskFromCams(h.stack[h.index].cams || []),
+      overrides: cloneOverridesMap(h.stack[h.index].overrides || {{}}),
+    }};
+  }}
+  return null;
+}}
+
 function offlineDraftKey(group = ACTIVE_GROUP) {{
   return `rf2camtool_draft_${{DATA.slug || 'track'}}_g${{group}}`;
+}}
+
+function syncOfflineDraftMetaAllGroups() {{
+  if (location.protocol !== "file:") return;
+  for (const g of [1, 2, 3, 4]) {{
+    try {{
+      const raw = localStorage.getItem(offlineDraftKey(g));
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.cams)) {{
+        draftMeta[String(g)] = {{ has_draft: true, saved_at: parsed.saved_at || "" }};
+      }}
+    }} catch (_e) {{}}
+  }}
 }}
 
 function restoreOfflineDraftIfAvailable(group = ACTIVE_GROUP) {{
@@ -1232,8 +1319,12 @@ function restoreOfflineDraftIfAvailable(group = ACTIVE_GROUP) {{
 
 function updateDraftUI() {{
   const meta = draftMeta[String(ACTIVE_GROUP)] || {{ has_draft: false, saved_at: "" }};
+  const activeDirty = hasGroupUnsavedEdits(ACTIVE_GROUP) || Boolean(meta.has_draft) || Object.keys(overrides).length > 0;
+  const anyDirtyOrDraft = hasAnyUnsavedEdits() || getDraftGroupsList().length > 0 || Object.keys(overrides).length > 0;
   const discardBtn = document.getElementById("btnDiscardDraft");
-  if (discardBtn) discardBtn.style.display = meta.has_draft ? "inline-block" : "none";
+  if (discardBtn) discardBtn.style.display = (DATA.loaded && activeDirty) ? "inline-block" : "none";
+  const discardAllBtn = document.getElementById("btnDiscardAll");
+  if (discardAllBtn) discardAllBtn.style.display = (DATA.loaded && anyDirtyOrDraft) ? "inline-block" : "none";
   updateOvCountLabel();
 }}
 
@@ -1295,43 +1386,62 @@ function redoStudio() {{
 async function saveStudioEdits() {{
   if (!DATA.loaded) return;
   const statusEl = document.getElementById("ovCount");
+  syncActiveHistorySnapshot();
+  const dirtyGroups = getDirtyGroupsList();
+  const targetGroups = dirtyGroups.length ? dirtyGroups : [ACTIVE_GROUP];
+
   if (location.protocol === "file:") {{
     try {{
       const savedAt = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
-      localStorage.setItem(offlineDraftKey(ACTIVE_GROUP), JSON.stringify({{
-        saved_at: savedAt,
-        cams: stripTransientRiskFromCams(cams),
-        overrides: cloneOverridesMap(overrides),
-      }}));
-      const hist = ensureGroupHistory(ACTIVE_GROUP);
-      hist.savedIndex = hist.index;
-      draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: true, saved_at: savedAt }};
+      for (const g of targetGroups) {{
+        const st = getGroupPayloadState(g);
+        if (!st) continue;
+        localStorage.setItem(offlineDraftKey(g), JSON.stringify({{
+          saved_at: savedAt,
+          cams: st.cameras,
+          overrides: st.overrides,
+        }}));
+        const hist = ensureGroupHistory(g);
+        if (hist.index >= 0) hist.savedIndex = hist.index;
+        draftMeta[String(g)] = {{ has_draft: true, saved_at: savedAt }};
+      }}
       updateHistoryUI();
-      statusEl.innerHTML = `<span style="color:#58a6ff;">Draft saved locally (browser storage) · ${{savedAt}}</span>`;
+      const grpLabel = targetGroups.map(g => `G${{g}}`).join(", ");
+      statusEl.innerHTML = `<span style="color:#58a6ff;">Draft saved locally (${{grpLabel}}) · ${{savedAt}}</span>`;
     }} catch (err) {{
       statusEl.innerHTML = `<span style="color:#f85149;">Draft save failed: ${{err}}</span>`;
     }}
     return;
   }}
-  statusEl.textContent = "Saving studio draft...";
+
+  const groupsPayload = {{}};
+  for (const g of targetGroups) {{
+    const st = getGroupPayloadState(g);
+    if (st) groupsPayload[String(g)] = st;
+  }}
+  statusEl.textContent = "Saving studio draft(s)...";
   try {{
     const r = await fetch("/api/save-draft", {{
       method: "POST",
       headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify({{ group: ACTIVE_GROUP, cameras: stripTransientRiskFromCams(cams), overrides }}),
+      body: JSON.stringify({{ group: ACTIVE_GROUP, active_group: ACTIVE_GROUP, groups: groupsPayload }}),
     }});
     const res = await r.json();
     if (!r.ok || !res.ok) {{
       statusEl.innerHTML = `<span style="color:#f85149;">Draft save error: ${{res.error || r.status}}</span>`;
       return;
     }}
-    const hist = ensureGroupHistory(ACTIVE_GROUP);
-    hist.savedIndex = hist.index;
-    draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || res.saved_at || "" }};
+    const savedGroups = res.saved_groups || targetGroups;
+    for (const g of savedGroups) {{
+      const hist = historyByGroup[String(g)];
+      if (hist && hist.index >= 0) hist.savedIndex = hist.index;
+    }}
+    draftMeta = buildDraftMetaFromPayload(res, ACTIVE_GROUP);
     if (res.group_counts) GROUP_COUNTS = res.group_counts;
     refreshHeaderAndSummary();
     updateHistoryUI();
-    statusEl.innerHTML = `<span style="color:#58a6ff;">Studio draft saved (without .CAM/.MAS): ${{res.draft_path}}</span>`;
+    const grpLabel = savedGroups.map(g => `G${{g}}`).join(", ");
+    statusEl.innerHTML = `<span style="color:#58a6ff;">Studio draft saved (${{grpLabel}}, without .CAM/.MAS): ${{res.draft_path}}</span>`;
   }} catch (err) {{
     statusEl.innerHTML = `<span style="color:#f85149;">Draft save error: ${{err}}</span>`;
   }}
@@ -1340,14 +1450,24 @@ async function saveStudioEdits() {{
 async function discardStudioDraft() {{
   if (!DATA.loaded) return;
   const statusEl = document.getElementById("ovCount");
+  try {{ localStorage.removeItem(offlineDraftKey(ACTIVE_GROUP)); }} catch (_e) {{}}
   if (location.protocol === "file:") {{
-    try {{ localStorage.removeItem(offlineDraftKey(ACTIVE_GROUP)); }} catch (_e) {{}}
+    const hadDraft = Boolean(draftMeta[String(ACTIVE_GROUP)]?.has_draft);
     draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: false, saved_at: "" }};
-    statusEl.textContent = "Cleared offline draft (reload file to restore original HTML cameras).";
-    updateHistoryUI();
+    const hist = historyByGroup[String(ACTIVE_GROUP)];
+    if (hist && hist.stack.length > 0 && hist.index !== 0) {{
+      hist.index = 0;
+      restoreHistoryEntry(hist.stack[0]);
+      resetGroupHistory(ACTIVE_GROUP, true);
+    }} else {{
+      updateHistoryUI();
+    }}
+    statusEl.textContent = hadDraft
+      ? "Cleared offline draft (reload file if edits were saved before opening)."
+      : `Reverted unsaved Group ${{ACTIVE_GROUP}} edits.`;
     return;
   }}
-  statusEl.textContent = "Discarding saved draft...";
+  statusEl.textContent = `Discarding Group ${{ACTIVE_GROUP}} changes...`;
   try {{
     const r = await fetch("/api/discard-draft", {{
       method: "POST",
@@ -1362,15 +1482,64 @@ async function discardStudioDraft() {{
     cams = res.cams || [];
     groupCams[String(ACTIVE_GROUP)] = cams;
     overrides = res.overrides || {{}};
-    draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || "" }};
+    draftMeta = buildDraftMetaFromPayload(res, ACTIVE_GROUP);
     if (res.group_counts) GROUP_COUNTS = res.group_counts;
     updateActivationSegments();
+    updateSwapRisk();
     resetGroupHistory(ACTIVE_GROUP, true);
     refreshHeaderAndSummary();
     selectCam(cams.length ? 0 : -1, false);
-    statusEl.innerHTML = `<span style="color:#3fb950;">Discarded saved draft — reverted Group ${{ACTIVE_GROUP}} to on-disk .CAM</span>`;
+    loadVisibleGroupOverlays(true);
+    statusEl.innerHTML = `<span style="color:#3fb950;">Discarded Group ${{ACTIVE_GROUP}} edits &amp; draft — reverted to on-disk .CAM</span>`;
   }} catch (err) {{
     statusEl.innerHTML = `<span style="color:#f85149;">Discard error: ${{err}}</span>`;
+  }}
+}}
+
+async function discardAllStudioChanges() {{
+  if (!DATA.loaded) return;
+  if (!confirm("Discard all unsaved studio edits and saved drafts across ALL groups (1–4) and revert to on-disk .CAM?")) return;
+  const statusEl = document.getElementById("ovCount");
+  for (const g of [1, 2, 3, 4]) {{
+    try {{ localStorage.removeItem(offlineDraftKey(g)); }} catch (_e) {{}}
+  }}
+  if (location.protocol === "file:") {{
+    draftMeta = {{}};
+    const activeHist = historyByGroup[String(ACTIVE_GROUP)];
+    const baseEntry = (activeHist && activeHist.stack.length > 0) ? activeHist.stack[0] : null;
+    historyByGroup = {{}};
+    if (baseEntry) restoreHistoryEntry(baseEntry);
+    resetGroupHistory(ACTIVE_GROUP, true);
+    statusEl.textContent = "Cleared all offline session changes & local drafts.";
+    return;
+  }}
+  statusEl.textContent = "Discarding all session edits & drafts...";
+  try {{
+    const r = await fetch("/api/discard-draft", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ all: true, group: ACTIVE_GROUP }}),
+    }});
+    const res = await r.json();
+    if (!r.ok || !res.ok) {{
+      statusEl.innerHTML = `<span style="color:#f85149;">Discard all error: ${{res.error || r.status}}</span>`;
+      return;
+    }}
+    cams = res.cams || [];
+    groupCams = {{ [String(ACTIVE_GROUP)]: cams }};
+    overrides = res.overrides || {{}};
+    historyByGroup = {{}};
+    draftMeta = buildDraftMetaFromPayload(res, ACTIVE_GROUP);
+    if (res.group_counts) GROUP_COUNTS = res.group_counts;
+    updateActivationSegments();
+    updateSwapRisk();
+    resetGroupHistory(ACTIVE_GROUP, true);
+    refreshHeaderAndSummary();
+    selectCam(cams.length ? 0 : -1, false);
+    loadVisibleGroupOverlays(true);
+    statusEl.innerHTML = `<span style="color:#3fb950;">Discarded all session edits &amp; drafts across all groups — reverted to on-disk .CAM</span>`;
+  }} catch (err) {{
+    statusEl.innerHTML = `<span style="color:#f85149;">Discard all error: ${{err}}</span>`;
   }}
 }}
 
@@ -3238,11 +3407,18 @@ function updateOvCountLabel() {{
   const el = document.getElementById("ovCount");
   if (!el) return;
   const ovCnt = Object.keys(overrides).length;
-  const hist = historyByGroup[String(ACTIVE_GROUP)];
-  const isDirty = Boolean(hist && hist.stack.length > 0 && hist.index !== hist.savedIndex);
+  const isDirty = hasGroupUnsavedEdits(ACTIVE_GROUP);
+  const otherDirty = getDirtyGroupsList().filter(g => g !== ACTIVE_GROUP);
   const meta = draftMeta[String(ACTIVE_GROUP)] || {{ has_draft: false, saved_at: "" }};
-  const draftTxt = meta.has_draft ? ` · Draft saved${{meta.saved_at ? ' (' + meta.saved_at + ')' : ''}}` : "";
-  el.innerHTML = (isDirty ? `<span class="dirty-dot">● Unsaved studio edits</span> · ` : "") + `${{ovCnt}} override(s)${{draftTxt}}`;
+  const otherDrafts = getDraftGroupsList().filter(g => g !== ACTIVE_GROUP);
+  const parts = [];
+  if (isDirty) parts.push(`<span class="dirty-dot">● Unsaved studio edits</span>`);
+  else if (otherDirty.length) parts.push(`<span class="dirty-dot">● Unsaved edits (${{otherDirty.map(g => 'G' + g).join(', ')}})</span>`);
+  parts.push(`${{ovCnt}} override(s)`);
+  if (isDirty && otherDirty.length) parts.push(`Also unsaved: ${{otherDirty.map(g => 'G' + g).join(', ')}}`);
+  if (meta.has_draft) parts.push(`Draft saved${{meta.saved_at ? ' (' + meta.saved_at + ')' : ''}}`);
+  if (otherDrafts.length) parts.push(`Drafts: ${{otherDrafts.map(g => 'G' + g).join(', ')}}`);
+  el.innerHTML = parts.join(" · ");
 }}
 
 function queueOverride(c) {{
@@ -3446,6 +3622,28 @@ function renderBulkInspector() {{
     chk.checked = cnt === selCams.length;
     chk.indeterminate = cnt > 0 && cnt < selCams.length;
   }});
+  const bkClipFarEl = document.getElementById("bkClipFar");
+  if (bkClipFarEl) {{
+    if (!selCams.length) {{
+      bkClipFarEl.placeholder = "(Keep)";
+    }} else {{
+      const clipVals = new Set(selCams.map(c => Number(overrides[c.name]?.clip_far ?? c.clip_far ?? 10000)));
+      if (clipVals.size === 1) {{
+        const [onlyVal] = clipVals;
+        bkClipFarEl.placeholder = `${{Number.isFinite(onlyVal) ? onlyVal : 10000}} (Keep)`;
+      }} else {{
+        bkClipFarEl.placeholder = "Mixed (Keep)";
+      }}
+    }}
+  }}
+}}
+
+function resetBulkClipFarInput() {{
+  const bkClipFarEl = document.getElementById("bkClipFar");
+  if (bkClipFarEl) {{
+    bkClipFarEl.value = "";
+    bkClipFarEl.setCustomValidity("");
+  }}
 }}
 
 function selectCam(idx, doFocus, preserveMulti = false) {{
@@ -3458,6 +3656,8 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
 
   if (!cams.length || idx < 0 || idx >= cams.length) {{
     selectedIdxs = new Set();
+    lastBulkSelKey = "";
+    resetBulkClipFarInput();
     document.getElementById("inspectorBody").style.display = "none";
     document.getElementById("bulkInspectorBody").style.display = "none";
     document.getElementById("selTitle").textContent = DATA.loaded ? "No Cameras in Group" : "Select a Track";
@@ -3483,12 +3683,19 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   const c = cams[idx];
 
   if (selectedIdxs.size > 1) {{
+    const bulkSelKey = `${{ACTIVE_GROUP}}:${{[...selectedIdxs].map(i => cams[i]?.name ?? i).sort().join(",")}}`;
+    if (bulkSelKey !== lastBulkSelKey) {{
+      lastBulkSelKey = bulkSelKey;
+      resetBulkClipFarInput();
+    }}
     document.getElementById("inspectorBody").style.display = "none";
     document.getElementById("bulkInspectorBody").style.display = "block";
     document.getElementById("selTitle").textContent = `${{selectedIdxs.size}} Cameras Selected`;
     document.getElementById("selSub").textContent = `Previewing ${{c.name}} · LCtrl+Click to toggle selection`;
     renderBulkInspector();
   }} else {{
+    lastBulkSelKey = "";
+    resetBulkClipFarInput();
     document.getElementById("bulkInspectorBody").style.display = "none";
     document.getElementById("inspectorBody").style.display = "block";
     document.getElementById("selTitle").textContent = c.name;
@@ -3632,6 +3839,7 @@ document.getElementById("btnBulkClearFp").addEventListener("click", () => {{
   draw();
   renderPeek();
 }});
+document.getElementById("bkClipFar").addEventListener("input", e => e.target.setCustomValidity(""));
 document.getElementById("btnApplyBulk").addEventListener("click", () => {{
   const bkType = document.getElementById("bkType").value;
   const bkFovRaw = document.getElementById("bkFov").value.trim();
@@ -3641,6 +3849,23 @@ document.getElementById("btnApplyBulk").addEventListener("click", () => {{
   const bkFlagsRaw = document.getElementById("bkFlags").value;
   const bkChase = document.getElementById("bkChase").value;
   const bkDy = parseFloat(document.getElementById("bkDy").value) || 0;
+  const bkClipFarEl = document.getElementById("bkClipFar");
+  if (bkClipFarEl && bkClipFarEl.validity && bkClipFarEl.validity.badInput) {{
+    bkClipFarEl.setCustomValidity("Enter a distance between 100 and 1,000,000 meters.");
+    bkClipFarEl.reportValidity();
+    return;
+  }}
+  const bkClipFarRaw = bkClipFarEl ? bkClipFarEl.value.trim() : "";
+  let bkClipFarVal = null;
+  if (bkClipFarRaw !== "") {{
+    bkClipFarVal = Number(bkClipFarRaw);
+    if (!Number.isFinite(bkClipFarVal) || bkClipFarVal < 100 || bkClipFarVal > 1000000) {{
+      bkClipFarEl.setCustomValidity("Enter a distance between 100 and 1,000,000 meters.");
+      bkClipFarEl.reportValidity();
+      return;
+    }}
+    bkClipFarEl.setCustomValidity("");
+  }}
 
   for (const idx of selectedIdxs) {{
     const c = cams[idx];
@@ -3652,6 +3877,10 @@ document.getElementById("btnApplyBulk").addEventListener("click", () => {{
     if (bkMaxZoomRaw !== "") {{
       const mz = parseFloat(bkMaxZoomRaw);
       if (!Number.isNaN(mz)) {{ c.max_zoom = mz; ov.max_zoom = mz; }}
+    }}
+    if (bkClipFarVal !== null) {{
+      c.clip_far = bkClipFarVal;
+      ov.clip_far = bkClipFarVal;
     }}
     let f1 = ov.flags1 ?? c.flags1 ?? 0;
     if (bkFlagsRaw !== "") f1 = ((parseInt(bkFlagsRaw, 10) || 0) & ~3) | (f1 & 3);
@@ -3670,6 +3899,7 @@ document.getElementById("btnApplyBulk").addEventListener("click", () => {{
     overrides[c.name] = ov;
   }}
   document.getElementById("bkDy").value = 0;
+  resetBulkClipFarInput();
   commitHistory("Bulk edit cameras");
   renderBulkInspector();
   refreshHeaderAndSummary();
@@ -3885,7 +4115,7 @@ document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", asyn
   GROUP_COUNTS = st.group_counts;
   cams = st.cams || [];
   overrides = st.overrides || {{}};
-  draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(st.has_draft), saved_at: st.draft_saved_at || "" }};
+  draftMeta = buildDraftMetaFromPayload(st, ACTIVE_GROUP);
   groupCams[String(g)] = cams;
   updateSwapRisk();
   resetGroupHistory(ACTIVE_GROUP, true);
@@ -4124,7 +4354,11 @@ async function runWizardGenerate() {{
       return;
     }}
     stopProgressPoll(true, "wz");
-    ACTIVE_GROUP = st.active_group || wizGroup;
+    const targetGrp = st.active_group || wizGroup;
+    if (targetGrp !== ACTIVE_GROUP) {{
+      syncActiveHistorySnapshot();
+    }}
+    ACTIVE_GROUP = targetGrp;
     GROUP_COUNTS = st.group_counts || GROUP_COUNTS;
     DATA.gen_params = st.gen_params || DATA.gen_params;
     cams = st.cams || [];
@@ -4180,11 +4414,18 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
     document.getElementById("ovCount").textContent = "Offline mode: use Export overrides.json";
     return;
   }}
+  syncActiveHistorySnapshot();
+  const groupsToSave = new Set([ACTIVE_GROUP, ...getDirtyGroupsList(), ...getDraftGroupsList()]);
+  const groupsPayload = {{}};
+  for (const g of groupsToSave) {{
+    const st = getGroupPayloadState(g);
+    if (st) groupsPayload[String(g)] = st;
+  }}
   document.getElementById("ovCount").textContent = "Applying & auditing .CAM...";
   const r = await fetch("/api/apply", {{
     method: "POST",
     headers: {{ "Content-Type": "application/json" }},
-    body: JSON.stringify({{ group: ACTIVE_GROUP, cameras: cams, overrides }}),
+    body: JSON.stringify({{ group: ACTIVE_GROUP, active_group: ACTIVE_GROUP, groups: groupsPayload }}),
   }});
   const res = await r.json();
   if (!r.ok || !res.ok) {{
@@ -4193,14 +4434,22 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
   }}
   const aud = res.audit || {{}};
   const prevName = cams[selectedIdx]?.name;
+  const appliedGroups = (res.applied_groups && res.applied_groups.length) ? res.applied_groups : [ACTIVE_GROUP];
   cams = res.cams || cams;
   overrides = {{}};
-  draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || "" }};
+  draftMeta = buildDraftMetaFromPayload(res, ACTIVE_GROUP);
   if (res.group_counts) GROUP_COUNTS = res.group_counts;
   groupCams[String(ACTIVE_GROUP)] = cams;
   for (let group = 1; group <= 4; group++) {{
-    if (group !== ACTIVE_GROUP) delete groupCams[String(group)];
+    if (group !== ACTIVE_GROUP) {{
+      delete groupCams[String(group)];
+      if (appliedGroups.includes(group)) {{
+        delete historyByGroup[String(group)];
+        try {{ localStorage.removeItem(offlineDraftKey(group)); }} catch (_e) {{}}
+      }}
+    }}
   }}
+  try {{ localStorage.removeItem(offlineDraftKey(ACTIVE_GROUP)); }} catch (_e) {{}}
   updateSwapRisk();
   resetGroupHistory(ACTIVE_GROUP, true);
   refreshHeaderAndSummary();
@@ -4210,8 +4459,9 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
   const cLine = aud.lines?.center || {{}};
   const swapCnt = aud.swap_risk_camera_count ?? 0;
   const swapHtml = swapCnt > 0 ? `<span style="color:#f85149;">Swap risk=${{swapCnt}}</span>` : `Swap risk=0`;
+  const grpSummary = appliedGroups.length > 1 ? ` · Groups ${{appliedGroups.map(g => 'G' + g).join('+')}}` : "";
   document.getElementById("ovCount").innerHTML =
-    `<span style="color:#3fb950;">Saved (${{res.mode}}): ${{res.saved_path}}</span><br>` +
+    `<span style="color:#3fb950;">Saved (${{res.mode}}${{grpSummary}}): ${{res.saved_path}}</span><br>` +
     `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}} · ${{swapHtml}}`;
 }});
 
@@ -4500,6 +4750,7 @@ document.getElementById("btnPlay").addEventListener("click", () => {{
 
 document.getElementById("btnSaveDraft").addEventListener("click", saveStudioEdits);
 document.getElementById("btnDiscardDraft").addEventListener("click", discardStudioDraft);
+document.getElementById("btnDiscardAll").addEventListener("click", discardAllStudioChanges);
 document.getElementById("btnDelCam").addEventListener("click", () => {{
   const c = cams[selectedIdx];
   if (!c) return;
@@ -4751,18 +5002,16 @@ function hydrateTrackPayload(payload) {{
   cams = payload.cams || [];
   N_WP = payload.n_wp || 0;
   STEP = payload.step || 1;
-  ACTIVE_GROUP = payload.active_group || 2;
+  ACTIVE_GROUP = payload.active_group || 1;
   groupCams = {{ [String(ACTIVE_GROUP)]: cams }};
-  GROUP_COUNTS = payload.group_counts || {{ "1": 0, "2": cams.length, "3": 0, "4": 0 }};
+  GROUP_COUNTS = payload.group_counts || {{ "1": cams.length, "2": 0, "3": 0, "4": 0 }};
   overrides = {{ ...(payload.overrides || {{}}) }};
   historyByGroup = {{}};
-  draftMeta = {{
-    [String(ACTIVE_GROUP)]: {{
-      has_draft: Boolean(payload.has_draft),
-      saved_at: payload.draft_saved_at || "",
-    }},
-  }};
-  if (location.protocol === "file:") restoreOfflineDraftIfAvailable(ACTIVE_GROUP);
+  draftMeta = buildDraftMetaFromPayload(payload, ACTIVE_GROUP);
+  if (location.protocol === "file:") {{
+    syncOfflineDraftMetaAllGroups();
+    restoreOfflineDraftIfAvailable(ACTIVE_GROUP);
+  }}
   meshCache.clear();
   lastMeshEye = null;
   gmtOpaqueVerts = 0;
@@ -4828,7 +5077,10 @@ window.addEventListener("beforeunload", e => {{
   }}
 }});
 
-if (location.protocol === "file:" && restoreOfflineDraftIfAvailable(ACTIVE_GROUP)) {{}}
+if (location.protocol === "file:") {{
+  syncOfflineDraftMetaAllGroups();
+  if (restoreOfflineDraftIfAvailable(ACTIVE_GROUP)) {{}}
+}}
 updateSwapRisk();
 resetGroupHistory(ACTIVE_GROUP, true);
 refreshHeaderAndSummary();
@@ -4899,7 +5151,7 @@ class ViewerSession:
         geom: rf2_gmt.SpatialTrackGeometry | None = None,
         layout: rf2_tracks.TrackLayout | None = None,
         track: Any | None = None,
-        active_group: int = 2,
+        active_group: int = 1,
         initial_cams: list[dict] | None = None,
         out_cam_path: Path | None = None,
         cand_cache_path: Path | None = None,
@@ -4944,6 +5196,7 @@ class ViewerSession:
         }
         self.group_cams: dict[int, list[dict]] = {}
         self.group_overrides: dict[int, dict] = {}
+        self.dirty_groups: set[int] = set()
         if initial_cams is not None:
             self.group_cams[self.active_group] = initial_cams
         self.group_counts = self._compute_group_counts()
@@ -5007,10 +5260,18 @@ class ViewerSession:
         groups = store.get("groups") or {}
         entry = groups.get(str(group))
         draft_groups = sorted(int(g) for g in groups.keys() if str(g).isdigit())
+        draft_meta_by_group = {
+            str(g): {
+                "has_draft": isinstance(groups.get(str(g)), dict) and isinstance(groups.get(str(g)).get("cams"), list),
+                "saved_at": str(groups.get(str(g)).get("saved_at", "")) if isinstance(groups.get(str(g)), dict) else "",
+            }
+            for g in draft_groups
+        }
         return {
             "has_draft": isinstance(entry, dict) and isinstance(entry.get("cams"), list),
             "draft_saved_at": str(entry.get("saved_at", "")) if isinstance(entry, dict) else "",
             "draft_groups": draft_groups,
+            "draft_meta_by_group": draft_meta_by_group,
         }
 
     def _compute_group_counts(self) -> dict[str, int]:
@@ -5134,7 +5395,7 @@ class ViewerSession:
             modmgr_exe=self._effective_modmgr(),
         )
 
-    def load_track(self, track_path: Path, *, layout_filter: str | None = None, group: int = 2) -> dict:
+    def load_track(self, track_path: Path, *, layout_filter: str | None = None, group: int = 1) -> dict:
         from rf2camtool import cam_gen
 
         try:
@@ -5176,6 +5437,7 @@ class ViewerSession:
                 self.cand_cache_path = cand_cache
                 self.group_cams = {}
                 self.group_overrides = {}
+                self.dirty_groups = set()
                 recs = self._load_group_if_needed(int(group))
                 self.gen_params = {
                     "preset": "spectator",
@@ -5233,47 +5495,77 @@ class ViewerSession:
                 **self._draft_meta_for_group(group),
             }
 
+    @staticmethod
+    def _clean_cam_records(raw_cams: list[dict]) -> list[dict]:
+        cleaned_cams = []
+        for cam in raw_cams:
+            c_copy = dict(cam)
+            if isinstance(c_copy.get("activation_points"), list):
+                c_copy["activation_points"] = [
+                    {k: v for k, v in pt.items() if k != "swap_risk"}
+                    for pt in c_copy["activation_points"]
+                ]
+            c_copy.pop("has_swap_risk", None)
+            c_copy.pop("_live_ground_y", None)
+            cleaned_cams.append(c_copy)
+        return cleaned_cams
+
     def save_draft(self, payload: dict) -> dict:
         if self.track is None or self.layout is None:
             raise RuntimeError("Save Studio Edits requires a loaded track.")
-        group = int(payload.get("group") or self.active_group)
-        if group not in (1, 2, 3, 4):
-            raise ValueError(f"Invalid camera group: {group}")
+        active_group = int(payload.get("active_group") or payload.get("group") or self.active_group)
+        if active_group not in (1, 2, 3, 4):
+            raise ValueError(f"Invalid camera group: {active_group}")
         with self.lock:
-            raw_cams = payload.get("cameras")
-            if raw_cams is None:
-                raw_cams = self._load_group_if_needed(group)
-            ov_map = dict(payload.get("overrides") or {})
-            cleaned_cams = []
-            for cam in raw_cams:
-                c_copy = dict(cam)
-                if isinstance(c_copy.get("activation_points"), list):
-                    c_copy["activation_points"] = [
-                        {k: v for k, v in pt.items() if k != "swap_risk"}
-                        for pt in c_copy["activation_points"]
-                    ]
-                c_copy.pop("has_swap_risk", None)
-                c_copy.pop("_live_ground_y", None)
-                cleaned_cams.append(c_copy)
+            groups_map = payload.get("groups")
+            entries: dict[int, tuple[list[dict], dict]] = {}
+            if isinstance(groups_map, dict) and groups_map:
+                for g_key, entry in groups_map.items():
+                    g = int(g_key)
+                    if g not in (1, 2, 3, 4):
+                        raise ValueError(f"Invalid camera group: {g}")
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_cams = entry.get("cameras")
+                    if raw_cams is None:
+                        raw_cams = self._load_group_if_needed(g)
+                    ov_map = dict(entry.get("overrides") or {})
+                    entries[g] = (self._clean_cam_records(raw_cams), ov_map)
+            else:
+                raw_cams = payload.get("cameras")
+                if raw_cams is None:
+                    raw_cams = self._load_group_if_needed(active_group)
+                ov_map = dict(payload.get("overrides") or {})
+                entries[active_group] = (self._clean_cam_records(raw_cams), ov_map)
+
+            if not entries:
+                raw_cams = self._load_group_if_needed(active_group)
+                entries[active_group] = (self._clean_cam_records(raw_cams), dict(self.group_overrides.get(active_group, {})))
+
             saved_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
             store = self._read_draft_store()
             store["slug"] = self.layout.slug
-            store.setdefault("groups", {})[str(group)] = {
-                "saved_at": saved_at,
-                "cams": cleaned_cams,
-                "overrides": ov_map,
-            }
+            store_groups = store.setdefault("groups", {})
+            saved_groups: list[int] = []
+            for g, (cleaned_cams, ov_map) in sorted(entries.items()):
+                store_groups[str(g)] = {
+                    "saved_at": saved_at,
+                    "cams": cleaned_cams,
+                    "overrides": ov_map,
+                }
+                self.group_cams[g] = cleaned_cams
+                self.group_overrides[g] = ov_map
+                saved_groups.append(g)
             draft_path = self._write_draft_store(store)
-            self.group_cams[group] = cleaned_cams
-            self.group_overrides[group] = ov_map
             self.group_counts = self._compute_group_counts()
             return {
                 "ok": True,
-                "group": group,
+                "group": active_group,
+                "saved_groups": saved_groups,
                 "draft_path": str(draft_path) if draft_path else "",
                 "saved_at": saved_at,
                 "group_counts": self.group_counts,
-                **self._draft_meta_for_group(group),
+                **self._draft_meta_for_group(active_group),
             }
 
     def discard_draft(self, payload: dict) -> dict:
@@ -5282,17 +5574,27 @@ class ViewerSession:
         group = int(payload.get("group") or self.active_group)
         if group not in (1, 2, 3, 4):
             raise ValueError(f"Invalid camera group: {group}")
+        discard_all = bool(payload.get("all"))
         with self.lock:
             store = self._read_draft_store()
             groups = store.get("groups") or {}
-            groups.pop(str(group), None)
-            self._write_draft_store(store)
-            self.group_cams.pop(group, None)
-            self.group_overrides.pop(group, None)
+            if discard_all:
+                store["groups"] = {}
+                self._write_draft_store(store)
+                self.group_cams.clear()
+                self.group_overrides.clear()
+                self.dirty_groups.clear()
+            else:
+                groups.pop(str(group), None)
+                self._write_draft_store(store)
+                self.group_cams.pop(group, None)
+                self.group_overrides.pop(group, None)
+                self.dirty_groups.discard(group)
             fresh_cams = self._load_group_if_needed(group)
             self.group_counts = self._compute_group_counts()
             return {
                 "ok": True,
+                "all": discard_all,
                 "group": group,
                 "cams": fresh_cams,
                 "overrides": {},
@@ -5510,6 +5812,9 @@ class ViewerSession:
                 recs = serialize_placed_cams([asdict(c) for c in placed], self.track)
                 self.active_group = group
                 self.group_cams[group] = recs
+                if scope == "full":
+                    self.group_overrides[group] = {}
+                self.dirty_groups.add(group)
                 self.gen_params = used_params
                 self.group_counts = self._compute_group_counts()
                 return {
@@ -5528,20 +5833,61 @@ class ViewerSession:
         if self.track is None or self.out_cam_path is None:
             raise RuntimeError("Apply requires an active TrackLayout and output .cam path.")
         with self.lock:
-            group = int(payload.get("group") or self.active_group)
-            raw_cams = payload.get("cameras")
-            if raw_cams is None:
-                raw_cams = self._load_group_if_needed(group)
-            ov_map = (payload.get("overrides") or {})
+            active_group = int(payload.get("active_group") or payload.get("group") or self.active_group)
+            if active_group not in (1, 2, 3, 4):
+                raise ValueError(f"Invalid camera group: {active_group}")
 
-            placed_list: list[cam_gen.PlacedCam] = []
-            for r in raw_cams:
-                name = str(r["name"])
-                ov = ov_map.get(name, {})
-                if ov.get("delete"):
-                    continue
-                placed_list.append(self._record_to_placed(r, group, ov))
-            cam_gen.update_activation_segments(self.track, placed_list)
+            groups_input: dict[int, tuple[list[dict] | None, dict | None]] = {}
+            groups_map = payload.get("groups")
+            if isinstance(groups_map, dict) and groups_map:
+                for g_key, entry in groups_map.items():
+                    g = int(g_key)
+                    if g not in (1, 2, 3, 4):
+                        raise ValueError(f"Invalid camera group: {g}")
+                    if isinstance(entry, dict):
+                        groups_input[g] = (entry.get("cameras"), entry.get("overrides"))
+            elif "group" in payload or "cameras" in payload or "overrides" in payload:
+                g = int(payload.get("group") or active_group)
+                if g not in (1, 2, 3, 4):
+                    raise ValueError(f"Invalid camera group: {g}")
+                groups_input[g] = (payload.get("cameras"), payload.get("overrides"))
+
+            store = self._read_draft_store()
+            store_groups = store.get("groups") or {}
+            draft_group_nums = {
+                int(k)
+                for k, v in store_groups.items()
+                if str(k).isdigit() and int(k) in (1, 2, 3, 4) and isinstance(v, dict) and isinstance(v.get("cams"), list)
+            }
+            candidate_groups = set(groups_input.keys()) | draft_group_nums | set(self.dirty_groups)
+            if not candidate_groups:
+                candidate_groups.add(active_group)
+
+            # Write non-active groups first, then active_group last so shared camera edits in the active view take precedence.
+            ordered_groups = sorted(g for g in candidate_groups if g != active_group)
+            if active_group in candidate_groups:
+                ordered_groups.append(active_group)
+
+            prepared: list[tuple[int, list[Any], dict]] = []
+            for g in ordered_groups:
+                if g in groups_input:
+                    raw_cams, ov_raw = groups_input[g]
+                    if raw_cams is None:
+                        raw_cams = self._load_group_if_needed(g)
+                    ov_map = dict(self.group_overrides.get(g, {}) if ov_raw is None else ov_raw)
+                else:
+                    raw_cams = self._load_group_if_needed(g)
+                    ov_map = dict(self.group_overrides.get(g, {}))
+
+                placed_list: list[cam_gen.PlacedCam] = []
+                for r in raw_cams:
+                    name = str(r["name"])
+                    ov = ov_map.get(name, {})
+                    if ov.get("delete"):
+                        continue
+                    placed_list.append(self._record_to_placed(r, g, ov))
+                cam_gen.update_activation_segments(self.track, placed_list)
+                prepared.append((g, placed_list, ov_map))
 
             src_cam = self.out_cam_path if self.out_cam_path.exists() else (self.layout.cam_path if self.layout else None)
             if self.layout and self.layout.source_kind == "mas":
@@ -5549,32 +5895,57 @@ class ViewerSession:
                 export_dir = self.layout.cache_dir / "export"
                 backup_dir = export_dir / "_backups"
                 dest_cam = export_dir / f"{self.layout.scn_path.stem}.cam"
-                ov_path = export_dir / f"{self.layout.slug}_group{group}_overrides.json"
-                ov_path.parent.mkdir(parents=True, exist_ok=True)
-                ov_path.write_text(json.dumps({"cameras": ov_map}, indent=2), encoding="utf-8")
             else:
                 mode = "loose"
                 backup_dir = (self.layout.root_dir / "_backups") if self.layout else (self.out_cam_path.parent / "_backups")
                 dest_cam = self.out_cam_path
-                ov_path = None
 
-            backup_path = cam_gen.write_cam_file(
-                src_cam,
-                dest_cam,
-                placed_list,
-                target_group=group,
-                remap_g15_to_g1=True,
-                backup_dir=backup_dir,
-            )
-            audit = cam_gen.audit_cam_group(dest_cam, self.track, group, geom=self.geom)
+            backup_path: Path | None = None
+            ov_path: Path | None = None
+            fresh_by_group: dict[int, list[dict]] = {}
+            for idx, (g, placed_list, ov_map) in enumerate(prepared):
+                if mode == "mas_export":
+                    cur_ov_path = self.layout.cache_dir / "export" / f"{self.layout.slug}_group{g}_overrides.json"
+                    cur_ov_path.parent.mkdir(parents=True, exist_ok=True)
+                    cur_ov_path.write_text(json.dumps({"cameras": ov_map}, indent=2), encoding="utf-8")
+                    if g == active_group or ov_path is None:
+                        ov_path = cur_ov_path
+                cur_backup = cam_gen.write_cam_file(
+                    src_cam,
+                    dest_cam,
+                    placed_list,
+                    target_group=g,
+                    remap_g15_to_g1=True,
+                    backup_dir=backup_dir if idx == 0 else None,
+                )
+                if idx == 0:
+                    backup_path = cur_backup
+                src_cam = dest_cam
+                fresh_cams = serialize_placed_cams([asdict(c) for c in placed_list], self.track)
+                fresh_by_group[g] = fresh_cams
+                self.group_cams[g] = fresh_cams
+                self.group_overrides[g] = {}
+                self.dirty_groups.discard(g)
+                store_groups.pop(str(g), None)
+
             self.out_cam_path = dest_cam
-            fresh_cams = serialize_placed_cams([asdict(c) for c in placed_list], self.track)
-            self.group_cams[group] = fresh_cams
-            self.group_overrides[group] = {}
-            store = self._read_draft_store()
-            if str(group) in (store.get("groups") or {}):
-                store["groups"].pop(str(group), None)
-                self._write_draft_store(store)
+            for other_g in (1, 2, 3, 4):
+                if other_g not in fresh_by_group and other_g not in self.dirty_groups:
+                    self.group_cams.pop(other_g, None)
+                    self.group_overrides.pop(other_g, None)
+            self._write_draft_store(store)
+
+            audits: dict[str, dict] = {}
+            for g, _, _ in prepared:
+                audits[str(g)] = cam_gen.audit_cam_group(dest_cam, self.track, g, geom=self.geom)
+            if str(active_group) in audits:
+                active_audit = audits[str(active_group)]
+            else:
+                active_audit = cam_gen.audit_cam_group(dest_cam, self.track, active_group, geom=self.geom)
+            active_fresh_cams = fresh_by_group.get(active_group)
+            if active_fresh_cams is None:
+                active_fresh_cams = self._load_group_if_needed(active_group)
+
             self.group_counts = self._compute_group_counts()
             return {
                 "ok": True,
@@ -5582,10 +5953,12 @@ class ViewerSession:
                 "saved_path": str(dest_cam),
                 "backup_path": str(backup_path) if backup_path else None,
                 "overrides_path": str(ov_path) if ov_path else None,
-                "audit": audit,
-                "cams": fresh_cams,
+                "audit": active_audit,
+                "audits": audits,
+                "applied_groups": sorted(g for g, _, _ in prepared),
+                "cams": active_fresh_cams,
                 "group_counts": self.group_counts,
-                **self._draft_meta_for_group(group),
+                **self._draft_meta_for_group(active_group),
             }
 
     def resolve_swaps(self, payload: dict) -> dict:
@@ -5829,7 +6202,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Launch the browser-based rF2 Camera Studio with live 3D GMT & track picker.")
     parser.add_argument("--track", type=Path, help="Optional track folder to pre-load on launch")
     parser.add_argument("--layout", type=str, help="Layout name filter when --track has multiple layouts")
-    parser.add_argument("--group", type=int, default=2, choices=(1, 2, 3, 4), help="Initial camera group (1..4)")
+    parser.add_argument("--group", type=int, default=1, choices=(1, 2, 3, 4), help="Initial camera group (1..4)")
     parser.add_argument("--rf2-root", type=Path, help="Optional rFactor 2 installation root directory")
     parser.add_argument("--modmgr", type=Path, help="Optional path to Bin64/ModMgr.exe for .MAS extraction")
     parser.add_argument("--html", type=Path, help="Optional legacy offline HTML review file")

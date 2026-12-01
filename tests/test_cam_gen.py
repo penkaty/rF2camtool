@@ -6,7 +6,10 @@ import http.client
 import json
 import math
 import pathlib
+import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -924,6 +927,7 @@ StaticCam=CAM_G2
                     "ovMaxZoom",
                     "wzPathMode",
                     "bkChase",
+                    "bkClipFar",
                 ):
                     self.assertIn(marker, html)
 
@@ -964,13 +968,18 @@ StaticCam=CAM_G2
                 edited[0]["flags1"] = 1
                 edited[0]["min_fov"] = 3.25
                 edited[0]["max_zoom"] = 0.08
-                ap_req = json.dumps({"group": 2, "cameras": edited, "overrides": {}}).encode("utf-8")
+                bulk_ov = {
+                    edited[0]["name"]: {"clip_far": 4321.0},
+                    edited[1]["name"]: {"clip_far": 4321.0},
+                }
+                ap_req = json.dumps({"group": 2, "cameras": edited, "overrides": bulk_ov}).encode("utf-8")
                 conn.request("POST", "/api/apply", body=ap_req, headers={"Content-Type": "application/json"})
                 ap_res = json.loads(conn.getresponse().read())
                 self.assertTrue(ap_res["ok"])
                 cam_txt = pathlib.Path(ap_res["saved_path"]).read_text(encoding="latin-1")
                 self.assertIn("MinimumFOV=(3.250000)", cam_txt)
                 self.assertIn("MaximumZoomFactor=(0.080000)", cam_txt)
+                self.assertEqual(cam_txt.count("4321.000000"), 2)
                 conn.close()
             finally:
                 srv.shutdown()
@@ -1822,6 +1831,769 @@ StaticCam=CAM_G2
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_studio_bulk_culling_distance_js_behavior(self) -> None:
+        def _cam(idx: int, name: str, clip_far: float) -> dict:
+            return {
+                "idx": idx,
+                "name": name,
+                "type": "TrackingCam",
+                "group": 2,
+                "groups_mask": 2,
+                "pos": [float(idx * 20), 3.0, 10.0],
+                "aim": [float(idx * 20), 0.85, 0.0],
+                "act": [float(idx * 20), 0.0, 0.0],
+                "rad": 14.0,
+                "act_wp": idx * 2,
+                "seg_s": idx * 2,
+                "seg_e": idx * 2 + 1,
+                "activation_points": [{"act": [float(idx * 20), 0.0, 0.0], "rad": 14.0, "act_wp": idx * 2, "seg_s": idx * 2, "seg_e": idx * 2 + 1, "span_m": 40.0}],
+                "km": round(idx * 0.05, 3),
+                "fov": 32.0,
+                "fov_min": 32.0,
+                "min_fov": 5.0,
+                "max_zoom": 0.10,
+                "clip_near": 0.5,
+                "clip_far": clip_far,
+                "flags1": 0,
+                "tier": "bank",
+                "dy_g": 3.0,
+                "dy_r": 3.0,
+                "h_dist": 10.0,
+                "vis_m": 40.0,
+                "hp_clr": 50.0,
+                "is_hp": False,
+                "is_vil": False,
+                "fol_hits": 0,
+                "mov_rate": 0.0,
+                "anchors": [],
+                "ctrl_pts": [],
+            }
+
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(2),
+            "loaded": True,
+            "n_wp": 10,
+            "step": 1,
+            "wp_step_m": 10.0,
+            "track_len_m": 100.0,
+            "track_len_exact_m": 100.0,
+            "track_xyz": [[float(i * 10), 0.0, 0.0] for i in range(10)],
+            "track_wp_xyz": [[float(i * 10), 0.0, 0.0] for i in range(10)],
+            "track_s": [float(i * 10) for i in range(10)],
+            "track_hp": [False] * 10,
+            "crowd_xyz": [],
+            "cams": [_cam(0, "CAM_A", 1450.0), _cam(1, "CAM_B", 1450.0), _cam(2, "CAM_C", 3500.0)],
+            "group_counts": {"1": 0, "2": 3, "3": 0, "4": 0},
+        }
+        html = rf2_cam_viewer.render_studio_html(payload)
+        self.assertIn('id="bkClipFar"', html)
+        js_code = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available for studio JS DOM harness test")
+
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+const fs = require("fs");
+
+const [jsPath, idsJson] = process.argv.slice(2);
+const ids = JSON.parse(idsJson);
+const jsCode = fs.readFileSync(jsPath, "utf8");
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...a) => a.forEach(x => s.add(x)),
+    remove: (...a) => a.forEach(x => s.delete(x)),
+    toggle: (x, f) => (f === undefined ? (s.has(x) ? (s.delete(x), false) : (s.add(x), true)) : (f ? s.add(x) : s.delete(x), !!f)),
+    contains: x => s.has(x),
+  };
+}
+const ctx2d = new Proxy({}, { get: (_t, prop) => (prop === "measureText" ? () => ({ width: 10 }) : () => {}) });
+function makeEl(id = "", extra = {}) {
+  const listeners = {};
+  const el = {
+    id,
+    value: "",
+    placeholder: "",
+    checked: false,
+    indeterminate: false,
+    disabled: false,
+    textContent: "",
+    innerHTML: "",
+    width: 800,
+    height: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    style: {},
+    dataset: {},
+    validity: { badInput: false },
+    customError: "",
+    reportedInvalidCount: 0,
+    classList: makeClassList(),
+    setCustomValidity(msg) { this.customError = String(msg || ""); },
+    reportValidity() { if (this.customError) this.reportedInvalidCount += 1; return !this.customError; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: el, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    focus() {},
+    parentElement: { getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; } },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    getContext(kind) { return kind === "2d" ? ctx2d : null; },
+    ...extra,
+  };
+  return el;
+}
+
+const byId = {};
+for (const id of ids) byId[id] = makeEl(id);
+byId.bkDy.value = "0";
+byId.fpHeightOff.value = "2.0";
+byId.ovMinFov.value = "5";
+byId.ovMaxZoom.value = "0.10";
+byId.wzClipFar.value = "10000";
+
+const grpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const bulkGrpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const tabBtns = [1, 2, 3, 4].map(g => makeEl("", { dataset: { group: String(g) } }));
+const overlayGroupChks = [1, 2, 3, 4].map(g => byId[`chkG${g}`]);
+const docListeners = {};
+const winListeners = {};
+const bodyEl = makeEl("body");
+
+const sandbox = {
+  console,
+  Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, Promise, Error,
+  Float32Array, Uint8Array, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 1,
+  performance: { now: () => 0 },
+  fetch: async () => ({ ok: false, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) }),
+  URL: { createObjectURL: () => "blob:mock" },
+  Blob: function Blob() {},
+  alert: () => {},
+  confirm: () => true,
+  location: { protocol: "file:" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  document: {
+    body: bodyEl,
+    fullscreenElement: null,
+    getElementById: id => byId[id] || (byId[id] = makeEl(id)),
+    querySelectorAll(sel) {
+      if (sel === ".grp-chk") return grpChks;
+      if (sel === ".bulk-grp-chk") return bulkGrpChks;
+      if (sel === ".gbtn") return tabBtns;
+      if (sel === ".overlay-bar input[id^='chkG']") return overlayGroupChks;
+      return [];
+    },
+    querySelector: () => null,
+    addEventListener: (ev, fn) => (docListeners[ev] = docListeners[ev] || []).push(fn),
+  },
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.addEventListener = (ev, fn) => (winListeners[ev] = winListeners[ev] || []).push(fn);
+sandbox.globalThis = sandbox;
+vm.runInNewContext(jsCode + "\nglobalThis.__testState = () => ({ cams, overrides });", sandbox);
+const state = () => sandbox.__testState();
+
+// 1. Single selection hides bulkInspectorBody
+assert.strictEqual(byId.inspectorBody.style.display, "block");
+assert.strictEqual(byId.bulkInspectorBody.style.display, "none");
+
+// 2. Mass-select CAM_A (1450) + CAM_B (1450) -> uniform placeholder "1450 (Keep)"
+sandbox.handleCamClick(1, { ctrlKey: true }, false);
+assert.strictEqual(byId.inspectorBody.style.display, "none");
+assert.strictEqual(byId.bulkInspectorBody.style.display, "block");
+assert.strictEqual(byId.bkClipFar.value, "");
+assert.strictEqual(byId.bkClipFar.placeholder, "1450 (Keep)");
+
+// 3. Add CAM_C (3500) -> mixed placeholder "Mixed (Keep)"
+sandbox.handleCamClick(2, { ctrlKey: true }, false);
+assert.strictEqual(byId.bkClipFar.placeholder, "Mixed (Keep)");
+assert.strictEqual(byId.bkClipFar.value, "");
+
+// 4. Leaving #bkClipFar blank while editing dY preserves existing clip_far values
+byId.bkDy.value = "1.5";
+byId.btnApplyBulk.dispatch("click");
+assert.strictEqual(state().cams[0].clip_far, 1450);
+assert.strictEqual(state().cams[1].clip_far, 1450);
+assert.strictEqual(state().cams[2].clip_far, 3500);
+assert.strictEqual(byId.bkClipFar.placeholder, "Mixed (Keep)");
+
+// 5. Invalid values (<100, >1000000, badInput) trigger validity error & abort mutation
+for (const bad of [{ value: "50", badInput: false }, { value: "2000000", badInput: false }, { value: "", badInput: true }]) {
+  byId.bkClipFar.value = bad.value;
+  byId.bkClipFar.validity.badInput = bad.badInput;
+  byId.bkClipFar.customError = "";
+  const prevReportCount = byId.bkClipFar.reportedInvalidCount;
+  byId.btnApplyBulk.dispatch("click");
+  assert.ok(byId.bkClipFar.customError.length > 0);
+  assert.strictEqual(byId.bkClipFar.reportedInvalidCount, prevReportCount + 1);
+  assert.strictEqual(state().cams[2].clip_far, 3500);
+}
+byId.bkClipFar.validity.badInput = false;
+byId.bkClipFar.dispatch("input");
+assert.strictEqual(byId.bkClipFar.customError, "");
+
+// 6. Toggling group checkbox mid-edit keeps typed bkClipFar value; Apply updates all & resets
+byId.bkClipFar.value = "4500";
+bulkGrpChks[0].checked = true;
+bulkGrpChks[0].dispatch("change");
+assert.strictEqual(byId.bkClipFar.value, "4500");
+
+byId.btnApplyBulk.dispatch("click");
+for (const c of state().cams) {
+  assert.strictEqual(c.clip_far, 4500);
+  assert.strictEqual(state().overrides[c.name].clip_far, 4500);
+}
+assert.strictEqual(byId.bkClipFar.value, "");
+assert.strictEqual(byId.bkClipFar.placeholder, "4500 (Keep)");
+
+// 7. Undo restores mixed clip_far values and placeholder
+byId.btnUndo.dispatch("click");
+assert.strictEqual(state().cams[0].clip_far, 1450);
+assert.strictEqual(state().cams[2].clip_far, 3500);
+assert.strictEqual(byId.bkClipFar.placeholder, "Mixed (Keep)");
+
+// 8. Selection change clears any typed bkClipFar value and updates single inspector on clear
+byId.bkClipFar.value = "7777";
+sandbox.handleCamClick(2, { ctrlKey: true }, false); // toggle CAM_C off -> CAM_A + CAM_B remain
+assert.strictEqual(byId.bkClipFar.value, "");
+assert.strictEqual(byId.bkClipFar.placeholder, "1450 (Keep)");
+byId.btnClearSel.dispatch("click");
+assert.strictEqual(byId.bulkInspectorBody.style.display, "none");
+assert.strictEqual(byId.inspectorBody.style.display, "block");
+assert.strictEqual(byId.ovClipFar.value, 1450);
+
+// 9. Select All + boundary clip_far (100 and 1000000) + co-editing existing bulk properties
+byId.btnSelectAll.dispatch("click");
+assert.strictEqual(byId.bulkInspectorBody.style.display, "block");
+assert.strictEqual(byId.bkClipFar.placeholder, "Mixed (Keep)");
+byId.bkType.value = "StaticCam";
+byId.bkClipFar.value = "100";
+byId.btnApplyBulk.dispatch("click");
+for (const c of state().cams) {
+  assert.strictEqual(c.type, "StaticCam");
+  assert.strictEqual(c.clip_far, 100);
+}
+assert.strictEqual(byId.bkClipFar.placeholder, "100 (Keep)");
+
+byId.bkClipFar.value = "1000000";
+byId.btnApplyBulk.dispatch("click");
+for (const c of state().cams) {
+  assert.strictEqual(c.clip_far, 1000000);
+}
+assert.strictEqual(byId.bkClipFar.placeholder, "1000000 (Keep)");
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            js_file = td_path / "studio.js"
+            harness_file = td_path / "harness.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            chk = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = subprocess.run(
+                [node_exe, str(harness_file), str(js_file), json.dumps(ids)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+
+    def test_studio_defaults_to_group1_and_multi_group_save_apply_discard(self) -> None:
+        # 1. Verify default active_group=1 across empty_studio_payload, rendered HTML, and ViewerSession
+        empty_payload = rf2_cam_viewer.empty_studio_payload()
+        self.assertEqual(empty_payload["active_group"], 1)
+        empty_html = rf2_cam_viewer.render_studio_html(empty_payload)
+        self.assertIn("ACTIVE: GROUP 1", empty_html)
+        default_session = rf2_cam_viewer.ViewerSession()
+        self.assertEqual(default_session.active_group, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            moddev_loc = root / "MockRF2" / "ModDev" / "Locations"
+            track_dir, layout_dir = _build_synthetic_circuit(moddev_loc)
+            cam_file = layout_dir / "CIRCUIT_A.cam"
+            cam_txt = cam_file.read_text(encoding="latin-1")
+
+            def _cam_block(name: str, group_bit: int, x: float) -> str:
+                return (
+                    f"TrackingCam={name}\n{{\n"
+                    f"  Position=({x:.6f}, 3.500000, 0.000000)\n"
+                    f"  Orientation=(0.000000, 0.000000, 0.000000)\n"
+                    f"  Fov=(36.000000, 36.000000)\n"
+                    f"  Clear=TRUE\n"
+                    f"  Color=(255, 255, 255)\n"
+                    f"  ClipPlanes=(0.500000, 1200.000000)\n"
+                    f"  LODMultiplier=(1.000000)\n"
+                    f"  Size=(1.000000, 1.000000)\n"
+                    f"  Center=(0.000000, 0.000000)\n"
+                    f"  MipmapLODBias=(0.000000)\n"
+                    f"  Flags1=(0)\n"
+                    f"  Flags2=(0)\n"
+                    f"  ActivationLocation=(-60.000000, 0.000000, 100.000000)\n"
+                    f"  ActivationRadius=(14.000000)\n"
+                    f"  TrackingRate=(18.000000)\n"
+                    f"  Groups={group_bit}\n"
+                    f"}}\n"
+                )
+
+            cam_file.write_text(
+                cam_txt.rstrip()
+                + "\n"
+                + _cam_block("CAM_G2_TEST", 2, -62.0)
+                + _cam_block("CAM_G3_TEST", 4, -64.0)
+                + _cam_block("CAM_G4_KEEP", 8, -68.0),
+                encoding="latin-1",
+            )
+            orig_cam_bytes = cam_file.read_bytes()
+
+            session = rf2_cam_viewer.ViewerSession(cache_root=root / "cache")
+            loaded = session.load_track(track_dir, layout_filter="CIRCUIT_A")
+            self.assertEqual(loaded["active_group"], 1)
+
+            srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+                def _req(method: str, path: str, body: dict | None = None) -> dict:
+                    raw = json.dumps(body).encode("utf-8") if body is not None else None
+                    hdr = {"Content-Type": "application/json"} if body is not None else {}
+                    conn.request(method, path, body=raw, headers=hdr)
+                    resp = conn.getresponse()
+                    return json.loads(resp.read())
+
+                g1_cams = _req("GET", "/api/group-cameras?group=1")["cams"]
+                g2_cams = _req("GET", "/api/group-cameras?group=2")["cams"]
+                g3_cams = _req("GET", "/api/group-cameras?group=3")["cams"]
+                orig_g1_clip = g1_cams[0]["clip_far"]
+                self.assertEqual(g2_cams[0]["name"], "CAM_G2_TEST")
+                self.assertEqual(g3_cams[0]["name"], "CAM_G3_TEST")
+
+                # 2. Save multi-group draft (G1 + G2) without touching .cam
+                g1_edit = json.loads(json.dumps(g1_cams))
+                g2_edit = json.loads(json.dumps(g2_cams))
+                g1_edit[0]["clip_far"] = 2222.0
+                g2_edit[0]["clip_far"] = 3333.0
+                saved = _req(
+                    "POST",
+                    "/api/save-draft",
+                    {
+                        "active_group": 2,
+                        "groups": {
+                            "1": {"cameras": g1_edit, "overrides": {g1_edit[0]["name"]: {"clip_far": 2222.0}}},
+                            "2": {"cameras": g2_edit, "overrides": {g2_edit[0]["name"]: {"clip_far": 3333.0}}},
+                        },
+                    },
+                )
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["saved_groups"], [1, 2])
+                self.assertEqual(saved["draft_groups"], [1, 2])
+                self.assertTrue(saved["draft_meta_by_group"]["1"]["has_draft"])
+                self.assertTrue(saved["draft_meta_by_group"]["2"]["has_draft"])
+                self.assertEqual(cam_file.read_bytes(), orig_cam_bytes)
+
+                # 3. Discard ONLY active group (G1) leaves G2 draft intact
+                disc1 = _req("POST", "/api/discard-draft", {"group": 1})
+                self.assertTrue(disc1["ok"])
+                self.assertFalse(disc1["has_draft"])
+                self.assertEqual(disc1["draft_groups"], [2])
+                self.assertEqual(disc1["cams"][0]["clip_far"], orig_g1_clip)
+
+                # 4. Re-save G1 + G2 drafts, then Discard All clears every group
+                _req(
+                    "POST",
+                    "/api/save-draft",
+                    {
+                        "active_group": 1,
+                        "groups": {
+                            "1": {"cameras": g1_edit, "overrides": {g1_edit[0]["name"]: {"clip_far": 2222.0}}},
+                            "2": {"cameras": g2_edit, "overrides": {g2_edit[0]["name"]: {"clip_far": 3333.0}}},
+                        },
+                    },
+                )
+                disc_all = _req("POST", "/api/discard-draft", {"all": True, "group": 1})
+                self.assertTrue(disc_all["ok"])
+                self.assertTrue(disc_all["all"])
+                self.assertEqual(disc_all["draft_groups"], [])
+                self.assertEqual(disc_all["draft_meta_by_group"], {})
+                self.assertEqual(disc_all["cams"][0]["clip_far"], orig_g1_clip)
+
+                # 5. Save G3 in studio_edits.json, edit G1+G2 in payload, keep G4 untouched, then Apply & Save .CAM
+                g3_edit = json.loads(json.dumps(g3_cams))
+                g3_edit[0]["clip_far"] = 4444.0
+                _req(
+                    "POST",
+                    "/api/save-draft",
+                    {"group": 3, "cameras": g3_edit, "overrides": {g3_edit[0]["name"]: {"clip_far": 4444.0}}},
+                )
+                g1_edit[0]["clip_far"] = 2500.0
+                g2_edit[0]["clip_far"] = 3500.0
+                applied = _req(
+                    "POST",
+                    "/api/apply",
+                    {
+                        "active_group": 2,
+                        "groups": {
+                            "1": {"cameras": g1_edit, "overrides": {g1_edit[0]["name"]: {"clip_far": 2500.0}}},
+                            "2": {"cameras": g2_edit, "overrides": {g2_edit[0]["name"]: {"clip_far": 3500.0}}},
+                        },
+                    },
+                )
+                self.assertTrue(applied["ok"])
+                self.assertEqual(applied["applied_groups"], [1, 2, 3])
+                self.assertEqual(applied["draft_groups"], [])
+                self.assertIsNotNone(applied["backup_path"])
+                self.assertEqual(len(list((track_dir / "_backups").glob("*.bak"))), 1)
+
+                layout = rf2_tracks.select_single_layout(track_dir, layout_filter="CIRCUIT_A", cache_root=root / "cache")
+                track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+                p1 = rf2_cam_gen.parse_cam_group_to_placed(cam_file, track, 1)
+                p2 = rf2_cam_gen.parse_cam_group_to_placed(cam_file, track, 2)
+                p3 = rf2_cam_gen.parse_cam_group_to_placed(cam_file, track, 3)
+                p4 = rf2_cam_gen.parse_cam_group_to_placed(cam_file, track, 4)
+                self.assertEqual(p1[0].clip_far, 2500.0)
+                self.assertEqual(p2[0].clip_far, 3500.0)
+                self.assertEqual(p3[0].clip_far, 4444.0)
+                self.assertEqual(p4[0].name, "CAM_G4_KEEP")
+                self.assertEqual(p4[0].clip_far, 1200.0)
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 6. Browser JS harness: default ACTIVE_GROUP=1, multi-group Save/Apply, and Discard Group vs Discard All
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available for studio JS multi-group test")
+
+        def _make_cam(idx: int, name: str, grp: int, clip_far: float) -> dict:
+            return {
+                "idx": idx,
+                "name": name,
+                "type": "TrackingCam",
+                "group": grp,
+                "groups_mask": 1 << (grp - 1),
+                "pos": [0.0, 2.0, 10.0],
+                "aim": [0.0, 1.0, 0.0],
+                "act": [float(idx * 20), 0.0, 0.0],
+                "act_wp": idx * 2,
+                "seg_s": 0,
+                "seg_e": 1,
+                "fov": 35.0,
+                "fov_min": 35.0,
+                "min_fov": 5.0,
+                "max_zoom": 0.10,
+                "flags1": 0,
+                "mov_rate": 0.0,
+                "rad": 14.0,
+                "dy_g": 2.0,
+                "dy_r": 2.0,
+                "h_dist": 10.0,
+                "km": 0.0,
+                "vis_m": 20.0,
+                "tier": "bank",
+                "is_hp": False,
+                "is_vil": False,
+                "fol_hits": 0,
+                "hp_clr": 50.0,
+                "clip_near": 0.5,
+                "clip_far": clip_far,
+                "activation_points": [{"act": [float(idx * 20), 0.0, 0.0], "rad": 14.0, "act_wp": idx * 2, "seg_s": 0, "seg_e": 1, "span_m": 20.0}],
+                "anchors": [],
+                "ctrl_pts": [],
+            }
+
+        g1_list = [_make_cam(0, "G1_CAM", 1, 1500.0)]
+        g2_list = [_make_cam(0, "G2_CAM", 2, 2500.0)]
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(),
+            "loaded": True,
+            "n_wp": 10,
+            "step": 1,
+            "wp_step_m": 10.0,
+            "track_len_m": 100.0,
+            "track_len_exact_m": 100.0,
+            "track_xyz": [[float(i * 10), 0.0, 0.0] for i in range(10)],
+            "track_wp_xyz": [[float(i * 10), 0.0, 0.0] for i in range(10)],
+            "track_s": [float(i * 10) for i in range(10)],
+            "track_hp": [False] * 10,
+            "crowd_xyz": [],
+            "cams": g1_list,
+            "group_counts": {"1": 1, "2": 1, "3": 0, "4": 0},
+        }
+        html = rf2_cam_viewer.render_studio_html(payload)
+        js_code = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+const fs = require("fs");
+
+const [jsPath, idsJson, g1Json, g2Json] = process.argv.slice(2);
+const ids = JSON.parse(idsJson);
+const g1Init = JSON.parse(g1Json);
+const g2Init = JSON.parse(g2Json);
+const jsCode = fs.readFileSync(jsPath, "utf8");
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...a) => a.forEach(x => s.add(x)),
+    remove: (...a) => a.forEach(x => s.delete(x)),
+    toggle: (x, f) => (f === undefined ? (s.has(x) ? (s.delete(x), false) : (s.add(x), true)) : (f ? s.add(x) : s.delete(x), !!f)),
+    contains: x => s.has(x),
+  };
+}
+const ctx2d = new Proxy({}, { get: (_t, prop) => (prop === "measureText" ? () => ({ width: 10 }) : () => {}) });
+function makeEl(id = "", extra = {}) {
+  const listeners = {};
+  const el = {
+    id, value: "", placeholder: "", checked: false, indeterminate: false, disabled: false,
+    textContent: "", innerHTML: "", width: 800, height: 600, clientWidth: 800, clientHeight: 600,
+    style: {}, dataset: {}, validity: { badInput: false }, customError: "",
+    classList: makeClassList(),
+    setCustomValidity(msg) { this.customError = String(msg || ""); },
+    reportValidity() { return !this.customError; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    async dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) await fn({ target: el, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    focus() {},
+    parentElement: { getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; } },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    getContext(kind) { return kind === "2d" ? ctx2d : null; },
+    ...extra,
+  };
+  return el;
+}
+
+const byId = {};
+for (const id of ids) byId[id] = makeEl(id);
+byId.bkDy.value = "0";
+byId.fpHeightOff.value = "2.0";
+byId.ovMinFov.value = "5";
+byId.ovMaxZoom.value = "0.10";
+byId.wzClipFar.value = "10000";
+
+const grpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const bulkGrpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const tabBtns = [1, 2, 3, 4].map(g => makeEl("", { dataset: { group: String(g) } }));
+const gbtns = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const overlayGroupChks = [1, 2, 3, 4].map(g => byId[`chkG${g}`]);
+const fetchLog = [];
+let confirmResult = true;
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, Promise, Error,
+  Float32Array, Uint8Array, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: () => 1, performance: { now: () => 0 },
+  URL: { createObjectURL: () => "blob:mock" }, Blob: function Blob() {},
+  alert: () => {}, confirm: () => confirmResult,
+  location: { protocol: "http:" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  fetch: async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    fetchLog.push({ url, body });
+    if (url === "/api/switch-group") {
+      const grp = body.group;
+      return {
+        ok: true,
+        json: async () => ({
+          active_group: grp,
+          group_counts: { "1": 1, "2": 1, "3": 0, "4": 0 },
+          cams: grp === 2 ? JSON.parse(JSON.stringify(g2Init)) : JSON.parse(JSON.stringify(g1Init)),
+          overrides: {},
+          has_draft: false,
+          draft_saved_at: "",
+          draft_groups: [],
+          draft_meta_by_group: {},
+        }),
+      };
+    }
+    if (url === "/api/save-draft") {
+      const savedGroups = Object.keys(body.groups || {}).map(Number).sort();
+      const meta = {};
+      for (const g of savedGroups) meta[String(g)] = { has_draft: true, saved_at: "2026-01-01" };
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          group: body.active_group,
+          saved_groups: savedGroups,
+          draft_path: "studio_edits.json",
+          saved_at: "2026-01-01",
+          has_draft: Boolean(meta[String(body.active_group)]),
+          draft_saved_at: "2026-01-01",
+          draft_groups: savedGroups,
+          draft_meta_by_group: meta,
+          group_counts: { "1": 1, "2": 1, "3": 0, "4": 0 },
+        }),
+      };
+    }
+    if (url === "/api/apply") {
+      const appliedGroups = Object.keys(body.groups || {}).map(Number).sort();
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          mode: "loose",
+          saved_path: "CIRCUIT_A.cam",
+          applied_groups: appliedGroups,
+          cams: body.groups[String(body.active_group)].cameras,
+          has_draft: false,
+          draft_saved_at: "",
+          draft_groups: [],
+          draft_meta_by_group: {},
+          audit: { total_cams: 1, flightpath_count: 0, autozoom_enabled_count: 0, swap_risk_camera_count: 0, lines: { center: { missed: 0 } } },
+          group_counts: { "1": 1, "2": 1, "3": 0, "4": 0 },
+        }),
+      };
+    }
+    if (url === "/api/discard-draft") {
+      const grp = body.group || 1;
+      const meta = body.all ? {} : { "1": { has_draft: true, saved_at: "2026-01-01" } };
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          all: Boolean(body.all),
+          group: grp,
+          cams: grp === 2 ? JSON.parse(JSON.stringify(g2Init)) : JSON.parse(JSON.stringify(g1Init)),
+          overrides: {},
+          has_draft: Boolean(meta[String(grp)]),
+          draft_saved_at: "",
+          draft_groups: body.all ? [] : [1],
+          draft_meta_by_group: meta,
+          group_counts: { "1": 1, "2": 1, "3": 0, "4": 0 },
+        }),
+      };
+    }
+    return { ok: false, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+  },
+  document: {
+    body: makeEl("body"),
+    fullscreenElement: null,
+    getElementById: id => byId[id] || (byId[id] = makeEl(id)),
+    querySelectorAll(sel) {
+      if (sel === ".grp-chk") return grpChks;
+      if (sel === ".bulk-grp-chk") return bulkGrpChks;
+      if (sel === ".tab[data-group]") return tabBtns;
+      if (sel === ".gbtn") return gbtns;
+      if (sel === ".overlay-bar input[id^='chkG']") return overlayGroupChks;
+      return [];
+    },
+    querySelector: () => null,
+    addEventListener: () => {},
+  },
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.addEventListener = () => {};
+sandbox.globalThis = sandbox;
+
+(async () => {
+  vm.runInNewContext(
+    jsCode + "\nglobalThis.__state = () => ({ ACTIVE_GROUP, cams, overrides, historyByGroup, draftMeta, hasAnyUnsavedEdits: hasAnyUnsavedEdits() });",
+    sandbox
+  );
+
+  assert.strictEqual(sandbox.__state().ACTIVE_GROUP, 1);
+  assert.strictEqual(byId.btnDiscardDraft.style.display, "none");
+  assert.strictEqual(byId.btnDiscardAll.style.display, "none");
+
+  // Edit Group 1
+  byId.ovClipFar.value = "5555";
+  await byId.ovClipFar.dispatch("input");
+  assert.strictEqual(byId.btnDiscardDraft.style.display, "inline-block");
+  assert.strictEqual(byId.btnDiscardAll.style.display, "inline-block");
+
+  // Switch to Group 2 and edit Group 2
+  await gbtns[1].dispatch("click");
+  assert.strictEqual(sandbox.__state().ACTIVE_GROUP, 2);
+  assert.strictEqual(byId.btnDiscardDraft.style.display, "none");
+  assert.strictEqual(byId.btnDiscardAll.style.display, "inline-block");
+  byId.ovClipFar.value = "6666";
+  await byId.ovClipFar.dispatch("input");
+  assert.strictEqual(byId.btnDiscardDraft.style.display, "inline-block");
+
+  // Save Studio Edits saves BOTH G1 and G2 and clears dirty indicators across both
+  await byId.btnSaveDraft.dispatch("click");
+  const saveCall = fetchLog.filter(x => x.url === "/api/save-draft").pop();
+  assert.deepStrictEqual(Object.keys(saveCall.body.groups).sort(), ["1", "2"]);
+  assert.strictEqual(saveCall.body.groups["1"].overrides.G1_CAM.clip_far, 5555);
+  assert.strictEqual(saveCall.body.groups["2"].overrides.G2_CAM.clip_far, 6666);
+  assert.strictEqual(sandbox.__state().hasAnyUnsavedEdits, false);
+
+  // Discard Group (active = G2) only discards G2
+  await byId.btnDiscardDraft.dispatch("click");
+  const discGrpCall = fetchLog.filter(x => x.url === "/api/discard-draft").pop();
+  assert.strictEqual(discGrpCall.body.group, 2);
+  assert.ok(!discGrpCall.body.all);
+  assert.strictEqual(sandbox.__state().draftMeta["1"].has_draft, true);
+  assert.strictEqual(byId.btnDiscardDraft.style.display, "none");
+  assert.strictEqual(byId.btnDiscardAll.style.display, "inline-block");
+
+  // Edit G2 again then click Apply & Save .CAM -> applies BOTH G1 (saved draft) and G2 (active edit)
+  byId.ovClipFar.value = "7777";
+  await byId.ovClipFar.dispatch("input");
+  await byId.btnApplyCam.dispatch("click");
+  const applyCall = fetchLog.filter(x => x.url === "/api/apply").pop();
+  assert.deepStrictEqual(Object.keys(applyCall.body.groups).sort(), ["1", "2"]);
+  assert.strictEqual(applyCall.body.groups["2"].overrides.G2_CAM.clip_far, 7777);
+  assert.strictEqual(sandbox.__state().hasAnyUnsavedEdits, false);
+  assert.strictEqual(byId.btnDiscardAll.style.display, "none");
+
+  // Edit G1 again, switch to G2, edit G2, then Discard All -> sends { all: true }
+  await gbtns[0].dispatch("click");
+  byId.ovClipFar.value = "8888";
+  await byId.ovClipFar.dispatch("input");
+  await gbtns[1].dispatch("click");
+  byId.ovClipFar.value = "9999";
+  await byId.ovClipFar.dispatch("input");
+  await byId.btnDiscardAll.dispatch("click");
+  const discAllCall = fetchLog.filter(x => x.url === "/api/discard-draft").pop();
+  assert.strictEqual(discAllCall.body.all, true);
+  assert.strictEqual(sandbox.__state().hasAnyUnsavedEdits, false);
+  assert.strictEqual(byId.btnDiscardAll.style.display, "none");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            js_file = td_path / "studio.js"
+            harness_file = td_path / "harness_multi.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            chk = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = subprocess.run(
+                [node_exe, str(harness_file), str(js_file), json.dumps(ids), json.dumps(g1_list), json.dumps(g2_list)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
 
 
 if __name__ == "__main__":
