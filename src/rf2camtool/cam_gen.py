@@ -37,6 +37,7 @@ class AIWTrack:
     wp_step_m: float       # average arc spacing per WP (m)
     kappa: np.ndarray      # (N,) signed horizontal curvature (1/m)
     is_hairpin: np.ndarray # (N,) bool: tight corner / foldback zone
+    timing_sectors: dict | None = None
 
 
 @dataclass
@@ -333,6 +334,146 @@ def compute_target_count(
     return max(6, int(round(total_len / DEFAULT_SPACING_M)))
 
 
+def _build_timing_sectors_dict(
+    s_arr: np.ndarray,
+    total_len: float,
+    boundaries_wp: tuple[int, int, int],
+    *,
+    source: str,
+) -> dict:
+    """Build normalized timing sectors payload dict anchored at Start/Finish (`sf_wp`)."""
+    n = len(s_arr)
+    tlen = max(1e-3, float(total_len))
+    sf_wp, s2_wp, s3_wp = (int(boundaries_wp[0]) % n, int(boundaries_wp[1]) % n, int(boundaries_wp[2]) % n)
+    sf_s = float(s_arr[sf_wp])
+    d2 = float((float(s_arr[s2_wp]) - sf_s) % tlen)
+    d3 = float((float(s_arr[s3_wp]) - sf_s) % tlen)
+    if d2 <= 0.0:
+        d2 = tlen / 3.0
+    if d3 <= d2:
+        d3 = (2.0 * tlen) / 3.0
+    edges = [
+        (1, "S1", sf_wp, s2_wp, 0.0, d2),
+        (2, "S2", s2_wp, s3_wp, d2, d3),
+        (3, "S3", s3_wp, sf_wp, d3, tlen),
+    ]
+    sectors = []
+    for sid, label, w0, w1, m0, m1 in edges:
+        seg_len = max(0.0, m1 - m0)
+        sectors.append(
+            {
+                "id": sid,
+                "label": label,
+                "start_wp": int(w0),
+                "end_wp": int(w1),
+                "start_lap_m": round(m0, 3),
+                "end_lap_m": round(m1, 3),
+                "len_m": round(seg_len, 3),
+                "frac": round(seg_len / tlen, 6),
+            }
+        )
+    return {
+        "source": source,
+        "sf_wp": sf_wp,
+        "boundaries_wp": [sf_wp, s2_wp, s3_wp],
+        "sectors": sectors,
+    }
+
+
+def _nearest_wp_index_for_s(s_arr: np.ndarray, total_len: float, target_s: float) -> int:
+    """Find main-branch waypoint index nearest cyclically along arc-length array `s_arr`."""
+    tlen = max(1e-3, float(total_len))
+    target = float(target_s) % tlen
+    idx = int(np.searchsorted(s_arr, target)) % len(s_arr)
+    cand = [(idx - 1) % len(s_arr), idx]
+    return min(cand, key=lambda i: float(cyclic_ds(float(s_arr[i]), target, tlen)))
+
+
+def _extract_aiw_timing_sectors(
+    s_arr: np.ndarray,
+    total_len: float,
+    wp_scores: list[tuple[int, float] | None],
+    sector_1_len: float | None,
+    sector_2_len: float | None,
+) -> dict:
+    """Resolve S1/S2/S3 AIW timing sector boundaries with validation and equal-thirds fallback."""
+    n = len(s_arr)
+    tlen = max(1.0, float(total_len))
+    min_sec_m = min(10.0, tlen * 0.05)
+
+    # 1. Exact per-waypoint wp_score transitions on main branch: (!=0 -> 0), (0 -> 1), (1 -> 2)
+    if len(wp_scores) == n and all(sc is not None for sc in wp_scores):
+        sf_wp = None
+        s2_wp = None
+        s3_wp = None
+        for i in range(n):
+            prev_sid = wp_scores[(i - 1) % n][0]
+            cur_sid = wp_scores[i][0]
+            if cur_sid == 0 and prev_sid != 0 and sf_wp is None:
+                sf_wp = i
+            elif cur_sid == 1 and prev_sid == 0 and s2_wp is None:
+                s2_wp = i
+            elif cur_sid == 2 and prev_sid == 1 and s3_wp is None:
+                s3_wp = i
+        if sf_wp is not None and s2_wp is not None and s3_wp is not None:
+            sf_s = float(s_arr[sf_wp])
+            d2 = float((float(s_arr[s2_wp]) - sf_s) % tlen)
+            d3 = float((float(s_arr[s3_wp]) - sf_s) % tlen)
+            if d2 >= min_sec_m and (d3 - d2) >= min_sec_m and (tlen - d3) >= min_sec_m:
+                return _build_timing_sectors_dict(
+                    s_arr, total_len, (sf_wp, s2_wp, s3_wp), source="aiw_wp_score"
+                )
+
+    # 2. Header sector_1_length / sector_2_length anchored at S/F
+    sf_wp = 0
+    if len(wp_scores) == n:
+        s0_wps = [i for i, sc in enumerate(wp_scores) if sc is not None and sc[0] == 0]
+        if s0_wps:
+            sf_wp = min(s0_wps, key=lambda i: float(wp_scores[i][1]))
+    if (
+        sector_1_len is not None
+        and sector_2_len is not None
+        and sector_1_len >= min_sec_m
+        and (sector_2_len - sector_1_len) >= min_sec_m
+        and (tlen - sector_2_len) >= min_sec_m
+    ):
+        sf_s = float(s_arr[sf_wp])
+        s2_wp = _nearest_wp_index_for_s(s_arr, total_len, sf_s + float(sector_1_len))
+        s3_wp = _nearest_wp_index_for_s(s_arr, total_len, sf_s + float(sector_2_len))
+        if len({sf_wp, s2_wp, s3_wp}) == 3:
+            d2 = float((float(s_arr[s2_wp]) - sf_s) % tlen)
+            d3 = float((float(s_arr[s3_wp]) - sf_s) % tlen)
+            if d2 >= min_sec_m and (d3 - d2) >= min_sec_m and (tlen - d3) >= min_sec_m:
+                return _build_timing_sectors_dict(
+                    s_arr, total_len, (sf_wp, s2_wp, s3_wp), source="aiw_header"
+                )
+
+    # 3. Equal-thirds fallback
+    s2_wp = _nearest_wp_index_for_s(s_arr, total_len, float(s_arr[sf_wp]) + tlen / 3.0)
+    s3_wp = _nearest_wp_index_for_s(s_arr, total_len, float(s_arr[sf_wp]) + (2.0 * tlen) / 3.0)
+    return _build_timing_sectors_dict(
+        s_arr, total_len, (sf_wp, s2_wp, s3_wp), source="fallback"
+    )
+
+
+def get_track_timing_sectors(track: AIWTrack) -> dict:
+    """Return validated S1/S2/S3 timing sector metadata for a loaded track."""
+    if isinstance(getattr(track, "timing_sectors", None), dict) and track.timing_sectors.get("sectors"):
+        return json.loads(json.dumps(track.timing_sectors))
+    tlen = float(getattr(track, "total_len", 0.0) or 0.0)
+    s_arr = getattr(track, "s", None)
+    if s_arr is None or len(s_arr) == 0 or tlen <= 0.0:
+        return {
+            "source": "fallback",
+            "sf_wp": 0,
+            "boundaries_wp": [0, 0, 0],
+            "sectors": [],
+        }
+    s2_wp = _nearest_wp_index_for_s(s_arr, tlen, tlen / 3.0)
+    s3_wp = _nearest_wp_index_for_s(s_arr, tlen, (2.0 * tlen) / 3.0)
+    return _build_timing_sectors_dict(s_arr, tlen, (0, s2_wp, s3_wp), source="fallback")
+
+
 def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
     """Parse main-branch (wp_branchID=0) geometry from an rF2 .AIW file."""
     wps: list[list[float]] = []
@@ -340,6 +481,9 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
     normals: list[list[float]] = []
     widths: list[list[float]] = []
     dwidths: list[list[float]] = []
+    wp_scores: list[tuple[int, float] | None] = []
+    sector_1_len: float | None = None
+    sector_2_len: float | None = None
     cur: dict = {}
 
     def flush() -> None:
@@ -349,13 +493,24 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
             normals.append(cur.get("normal", [0.0, 1.0, 0.0]))
             widths.append(cur.get("width", [3.5, 3.5, 4.0, 4.0]))
             dwidths.append(cur.get("dwidth", [4.0, 4.0, 0.0, 0.0]))
+            wp_scores.append(cur.get("wp_score"))
 
     with aiw_path.open("r", encoding="latin-1", errors="replace") as fh:
         for raw in fh:
             s = raw.split("//")[0].strip()
             if not s:
                 continue
-            if s.startswith("wp_pos="):
+            if s.startswith("sector_1_length="):
+                try:
+                    sector_1_len = float(s.split("=", 1)[1].strip("()").split(",")[0])
+                except ValueError:
+                    pass
+            elif s.startswith("sector_2_length="):
+                try:
+                    sector_2_len = float(s.split("=", 1)[1].strip("()").split(",")[0])
+                except ValueError:
+                    pass
+            elif s.startswith("wp_pos="):
                 flush()
                 cur = {"pos": [float(v) for v in s.split("=")[1].strip("()").split(",")[:3]]}
             elif s.startswith("wp_branchID="):
@@ -368,6 +523,13 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
                 cur["width"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:4]]
             elif s.startswith("wp_dwidth="):
                 cur["dwidth"] = [float(v) for v in s.split("=")[1].strip("()").split(",")[:4]]
+            elif s.startswith("wp_score="):
+                try:
+                    parts = s.split("=", 1)[1].strip("()").split(",")
+                    if len(parts) >= 2:
+                        cur["wp_score"] = (int(float(parts[0])), float(parts[1]))
+                except ValueError:
+                    pass
         flush()
 
     pts = np.asarray(wps, dtype=np.float64)
@@ -425,6 +587,10 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
     for shift in range(-dil_k, dil_k + 1):
         hp_dil |= np.roll(is_hp, shift)
 
+    timing_sectors = _extract_aiw_timing_sectors(
+        s_arr, total_len, wp_scores, sector_1_len, sector_2_len
+    )
+
     return AIWTrack(
         pts=pts,
         perp=perp,
@@ -438,6 +604,7 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
         wp_step_m=wp_step_m,
         kappa=kappa,
         is_hairpin=hp_dil,
+        timing_sectors=timing_sectors,
     )
 
 

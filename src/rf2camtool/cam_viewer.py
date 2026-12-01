@@ -435,6 +435,7 @@ def empty_studio_payload(active_group: int = 1) -> dict:
         "track_xyz": [],
         "track_wp_lr_off": [],
         "track_hp": [],
+        "sectors": None,
         "g1_xz": [],
         "crowd_xz": [],
         "cams": [],
@@ -499,6 +500,7 @@ def write_html_review(
         "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(track), 2).tolist(),
         "track_s": np.round(track.s, 3).tolist(),
         "track_hp": hp_sub.astype(int).tolist(),
+        "sectors": cam_gen.get_track_timing_sectors(track),
         "g1_xz": np.round(g1_positions[:, [0, 2]], 1).tolist() if len(g1_positions) else [],
         "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
         "cams": cam_records,
@@ -600,7 +602,20 @@ def render_studio_html(payload: dict) -> str:
   #map:active {{ cursor: grabbing; }}
   .overlay-bar {{ position: absolute; top: 10px; left: 10px; right: 80px; display: flex; gap: 6px; flex-wrap: wrap; background: rgba(22,27,34,0.92); padding: 6px 10px; border-radius: 8px; border: 1px solid #30363d; font-size: 11px; align-items: center; }}
   .overlay-bar label {{ display: flex; align-items: center; gap: 4px; cursor: pointer; }}
-  .legend {{ position: absolute; bottom: 10px; left: 10px; background: rgba(22,27,34,0.9); padding: 6px 10px; border-radius: 6px; border: 1px solid #30363d; font-size: 11px; color: #8b949e; max-width: calc(100% - 20px); }}
+  .map-bottom-stack {{ position: absolute; bottom: 10px; left: 10px; right: 10px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; z-index: 4; }}
+  .legend {{ align-self: flex-start; pointer-events: auto; background: rgba(22,27,34,0.9); padding: 5px 10px; border-radius: 6px; border: 1px solid #30363d; font-size: 11px; color: #8b949e; max-width: 100%; }}
+  .circuit-playback-bar {{ pointer-events: auto; background: rgba(22,27,34,0.94); border: 1px solid #30363d; border-radius: 8px; padding: 7px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 4px 16px rgba(0,0,0,0.45); }}
+  .cp-controls {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; }}
+  .cp-track-wrap {{ position: relative; height: 24px; border-radius: 5px; background: #0d1117; border: 1px solid #30363d; overflow: hidden; user-select: none; }}
+  .cp-sectors {{ width: 100%; height: 100%; display: flex; position: relative; z-index: 0; }}
+  .cp-sec {{ height: 100%; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 600; letter-spacing: 0.3px; color: rgba(230,237,243,0.88); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; border-right: 2px solid rgba(230,237,243,0.45); }}
+  .cp-sec:last-child {{ border-right: none; }}
+  .cp-sec.cp-s1 {{ background: rgba(56,139,253,0.16); }}
+  .cp-sec.cp-s2 {{ background: rgba(46,160,67,0.16); }}
+  .cp-sec.cp-s3 {{ background: rgba(210,153,34,0.16); }}
+  .cp-fill {{ position: absolute; top: 0; bottom: 0; left: 0; width: 0%; background: rgba(88,166,255,0.22); pointer-events: none; z-index: 1; }}
+  .cp-thumb {{ position: absolute; top: 0; bottom: 0; left: 0%; width: 3px; background: #ffd33d; box-shadow: 0 0 6px rgba(255,211,61,0.95); transform: translateX(-50%); pointer-events: none; z-index: 2; }}
+  .cp-range {{ position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; z-index: 3; }}
   .peek-wrap {{ padding: 8px 10px; border-bottom: 1px solid #30363d; background: #0d1117; position: relative; display: flex; flex-direction: column; }}
   .peek-wrap:fullscreen {{ padding: 0; width: 100vw; height: 100vh; background: #000; }}
   .peek-wrap:fullscreen #glPeek {{ width: 100%; height: 100%; aspect-ratio: auto; border: none; border-radius: 0; flex: 1; }}
@@ -725,7 +740,30 @@ def render_studio_html(payload: dict) -> str:
     <button class="btn" id="btnNewFpCam">+ New Flightpath Cam</button>
     <button class="btn" id="btnAddCamera">+ New Camera</button>
   </div>
-  <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Drag Selected Cam/Act Pt · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking · Pulsing Red=Swap Risk</div>
+  <div class="map-bottom-stack">
+    <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Drag Selected Cam/Act Pt · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking · Pulsing Red=Swap Risk</div>
+    <div id="circuitPlaybackBar" class="circuit-playback-bar">
+      <div class="cp-controls">
+        <button class="btn btn-primary" id="btnLapPlay" style="padding:3px 10px;font-size:11px;">Play Lap</button>
+        <button class="btn" id="btnLapReset" title="Jump car to Start/Finish">S/F</button>
+        <label style="display:flex;align-items:center;gap:4px;color:#8b949e;">Speed
+          <select id="lapSpeed" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:2px 5px;font-size:11px;">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+        </label>
+        <span id="lapHud" class="stats" style="color:#c9d1d9;margin-left:auto;">S1 · 0.00 / 0.00 km</span>
+      </div>
+      <div id="lapScrubBar" class="cp-track-wrap">
+        <div id="lapScrubSectors" class="cp-sectors"></div>
+        <div id="lapScrubFill" class="cp-fill"></div>
+        <div id="lapScrubThumb" class="cp-thumb"></div>
+        <input type="range" id="lapScrub" class="cp-range" min="0" max="1000" step="1" value="0" aria-label="Full circuit lap scrubber" />
+      </div>
+    </div>
+  </div>
 </div>
 
 <div class="panel panel-right">
@@ -2303,6 +2341,73 @@ function draw(now = performance.now()) {{
     }}
   }}
 
+  // AIW Timing Sector boundary markers (S/F, S2, S3)
+  if (DATA.loaded && DATA.track_wp_xyz && DATA.track_wp_xyz.length) {{
+    const secInfo = getTimingSectors();
+    if (secInfo && Array.isArray(secInfo.sectors)) {{
+      const secMeta = [
+        {{ idx: 0, label: "S/F", col: "#f0f6fc" }},
+        {{ idx: 1, label: "S2", col: "#58a6ff" }},
+        {{ idx: 2, label: "S3", col: "#d29922" }},
+      ];
+      ctx.save();
+      ctx.font = "bold 10px system-ui, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (const sm of secMeta) {{
+        const sec = secInfo.sectors[sm.idx];
+        if (!sec) continue;
+        const bWp = ((Number(sec.start_wp) || 0) % N_WP + N_WP) % N_WP;
+        const p0 = DATA.track_wp_xyz[bWp];
+        const p1 = DATA.track_wp_xyz[(bWp + 1) % N_WP];
+        if (!p0 || !p1) continue;
+        const [bx, bz] = w2s(p0[0], p0[2]);
+        if (bx < -30 || bx > w + 30 || bz < -30 || bz > h + 30) continue;
+        const [nx, nz] = w2s(p1[0], p1[2]);
+        let tx = nx - bx, tz = nz - bz;
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        const px = -tz, pz = tx;
+        const tickLen = sm.idx === 0 ? 10 : 8;
+        ctx.strokeStyle = sm.col;
+        ctx.lineWidth = sm.idx === 0 ? 2.5 : 2.0;
+        ctx.beginPath();
+        ctx.moveTo(bx - px * tickLen, bz - pz * tickLen);
+        ctx.lineTo(bx + px * tickLen, bz + pz * tickLen);
+        ctx.stroke();
+        ctx.fillStyle = sm.col;
+        ctx.fillText(sm.label, bx + px * (tickLen + 3), bz + pz * (tickLen + 3));
+      }}
+      ctx.restore();
+    }}
+  }}
+
+  // Live full-circuit car marker
+  if (circuitCarActive && circuitCarWpOverride !== null && DATA.track_wp_xyz && DATA.track_wp_xyz.length) {{
+    const cp = wpPoint(circuitCarWpOverride);
+    const cpAhead = wpPoint(circuitCarWpOverride + 1.0);
+    const [cx, cz] = w2s(cp[0], cp[2]);
+    const [ax, az] = w2s(cpAhead[0], cpAhead[2]);
+    let hx = ax - cx, hz = az - cz;
+    const hl = Math.hypot(hx, hz) || 1;
+    hx /= hl; hz /= hl;
+    const rx = -hz, rz = hx;
+    ctx.save();
+    ctx.fillStyle = "rgba(255,211,61,0.28)";
+    ctx.beginPath(); ctx.arc(cx, cz, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffd33d";
+    ctx.strokeStyle = "#0b0e12";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + hx * 8.5, cz + hz * 8.5);
+    ctx.lineTo(cx - hx * 5.5 + rx * 5.0, cz - hz * 5.5 + rz * 5.0);
+    ctx.lineTo(cx - hx * 5.5 - rx * 5.0, cz - hz * 5.5 - rz * 5.0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }}
+
   drawCompass(w);
 }}
 
@@ -2728,7 +2833,275 @@ const gl = glCanvas.getContext("webgl", {{ antialias: true }});
 let glProg = null, locPos = -1, locCol = -1, locMvp = null, locAlpha = null;
 let gmtBuf = null, gmtOpaqueVerts = 0, treeBuf = null, gmtTreeVerts = 0, dynBuf = null;
 const meshCache = new Map();
+const MAX_MESH_CACHE = 64;
+const CIRCUIT_BASE_SPEED_MPS = 45.0;
 let playTimer = null;
+let circuitPlaying = false;
+let circuitLapFrac = 0.0;
+let circuitCarActive = false;
+let circuitCarWpOverride = null;
+let circuitCamFracOverride = null;
+let selectingFromCircuitPlayback = false;
+let activeMeshReqSeq = 0;
+const meshPrefetchInFlight = new Set();
+
+function getTimingSectors() {{
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m || 0;
+  if (DATA.sectors && Array.isArray(DATA.sectors.sectors) && DATA.sectors.sectors.length === 3) {{
+    return DATA.sectors;
+  }}
+  if (totalLen <= 0 || !N_WP) {{
+    return {{ source: "fallback", sf_wp: 0, boundaries_wp: [0, 0, 0], sectors: [] }};
+  }}
+  const s1End = totalLen / 3.0;
+  const s2End = (2.0 * totalLen) / 3.0;
+  const s2Wp = DATA.track_s && DATA.track_s.length ? nearestWpAtS(s1End) : Math.floor(N_WP / 3);
+  const s3Wp = DATA.track_s && DATA.track_s.length ? nearestWpAtS(s2End) : Math.floor((2 * N_WP) / 3);
+  return {{
+    source: "fallback",
+    sf_wp: 0,
+    boundaries_wp: [0, s2Wp, s3Wp],
+    sectors: [
+      {{ id: 1, label: "S1", start_wp: 0, end_wp: s2Wp, start_lap_m: 0, end_lap_m: s1End, len_m: s1End, frac: 1 / 3 }},
+      {{ id: 2, label: "S2", start_wp: s2Wp, end_wp: s3Wp, start_lap_m: s1End, end_lap_m: s2End, len_m: s2End - s1End, frac: 1 / 3 }},
+      {{ id: 3, label: "S3", start_wp: s3Wp, end_wp: 0, start_lap_m: s2End, end_lap_m: totalLen, len_m: totalLen - s2End, frac: 1 / 3 }},
+    ],
+  }};
+}}
+
+function renderCircuitSectorBar() {{
+  const secHost = document.getElementById("lapScrubSectors");
+  const playBtn = document.getElementById("btnLapPlay");
+  const resetBtn = document.getElementById("btnLapReset");
+  const scrubEl = document.getElementById("lapScrub");
+  const canPlay = Boolean(DATA.loaded && DATA.track_s && DATA.track_s.length);
+  if (playBtn) playBtn.disabled = !canPlay;
+  if (resetBtn) resetBtn.disabled = !canPlay;
+  if (scrubEl) scrubEl.disabled = !canPlay;
+  if (!secHost) return;
+  const secInfo = getTimingSectors();
+  if (!canPlay || !secInfo.sectors.length) {{
+    secHost.innerHTML = `<div class="cp-sec cp-s1" style="flex:1 0 0%;border-right:none;color:#8b949e;">No Track Loaded</div>`;
+    return;
+  }}
+  secHost.innerHTML = secInfo.sectors.map((sec, idx) => {{
+    const lenKm = (Number(sec.len_m) / 1000).toFixed(2);
+    return `<div class="cp-sec cp-s${{idx + 1}}" data-sector-id="${{sec.id}}" style="flex:${{Math.max(1, Number(sec.len_m) || 1)}} 0 0%;" title="${{sec.label}}: ${{lenKm}} km (${{Math.round(Number(sec.start_lap_m) || 0)}}m - ${{Math.round(Number(sec.end_lap_m) || 0)}}m)">${{sec.label}} · ${{lenKm}}km</div>`;
+  }}).join("");
+}}
+
+function wpFloatAtS(targetS) {{
+  if (!DATA.track_s || !DATA.track_s.length || !N_WP) return 0;
+  const n = DATA.track_s.length;
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m || 1;
+  const target = ((targetS % totalLen) + totalLen) % totalLen;
+  let lo = 0, hi = n;
+  while (lo < hi) {{
+    const mid = (lo + hi) >> 1;
+    if (DATA.track_s[mid] <= target) lo = mid + 1;
+    else hi = mid;
+  }}
+  const i0 = (lo - 1 + n) % n;
+  const i1 = (i0 + 1) % n;
+  const s0 = DATA.track_s[i0];
+  const s1 = i1 === 0 ? totalLen : DATA.track_s[i1];
+  const span = Math.max(1e-4, i1 === 0 ? (totalLen - s0) : (s1 - s0));
+  let delta = target - s0;
+  if (i1 === 0 && target < s0) delta = (totalLen - s0) + target;
+  const frac = Math.max(0, Math.min(1, delta / span));
+  return (i0 + frac) % n;
+}}
+
+function getCircuitStateAtFrac(rawFrac) {{
+  const totalLen = Math.max(1e-3, DATA.track_len_exact_m || DATA.track_len_m || 1);
+  const lapFrac = Math.max(0, Math.min(0.999999, Number(rawFrac) || 0));
+  const lapDistM = lapFrac * totalLen;
+  const secInfo = getTimingSectors();
+  const sfWp = ((Number(secInfo.sf_wp) || 0) % Math.max(1, N_WP) + Math.max(1, N_WP)) % Math.max(1, N_WP);
+  const sfOffsetS = (DATA.track_s && DATA.track_s.length) ? (DATA.track_s[sfWp] || 0) : 0;
+  const trackS = (sfOffsetS + lapDistM) % totalLen;
+  const wpFloat = wpFloatAtS(trackS);
+  const carPos = wpPoint(wpFloat);
+  let sector = secInfo.sectors[0] || {{ id: 1, label: "S1", start_lap_m: 0, end_lap_m: totalLen, len_m: totalLen }};
+  for (const sec of secInfo.sectors) {{
+    if (lapDistM >= (sec.start_lap_m - 1e-4)) sector = sec;
+  }}
+  return {{ lapFrac, lapDistM, totalLen, trackS, wpFloat, carPos, sector }};
+}}
+
+function getSortedNonDeletedAnchors() {{
+  if (!DATA.track_s || !DATA.track_s.length) return [];
+  const anchors = [];
+  for (const c of cams) {{
+    if (overrides[c.name]?.delete) continue;
+    const pts = getActivationPoints(c);
+    for (let pointIdx = 0; pointIdx < pts.length; pointIdx++) {{
+      const point = pts[pointIdx];
+      const wp = ((Math.round(point.act_wp) % N_WP) + N_WP) % N_WP;
+      anchors.push({{
+        c,
+        point,
+        pointIdx,
+        wp,
+        s: DATA.track_s[wp] || 0,
+        rad: Number(point.rad) > 0 ? Number(point.rad) : 14.0,
+      }});
+    }}
+  }}
+  anchors.sort((a, b) => a.s - b.s || a.c.idx - b.c.idx || a.pointIdx - b.pointIdx);
+  return anchors;
+}}
+
+function resolveCircuitActiveCamera(carPos) {{
+  if (!cams.length || !carPos) return null;
+  let best = null;
+  let bestScore = Infinity;
+  let curScore = Infinity;
+  let curEntry = null;
+  for (const c of cams) {{
+    if (overrides[c.name]?.delete) continue;
+    const pts = getActivationPoints(c);
+    for (let pointIdx = 0; pointIdx < pts.length; pointIdx++) {{
+      const point = pts[pointIdx];
+      const rad = Number(point.rad) > 0 ? Number(point.rad) : 14.0;
+      const act = point.act || c.act || [0, 0, 0];
+      const score = Math.hypot(carPos[0] - act[0], carPos[1] - act[1], carPos[2] - act[2]) - rad;
+      const isCur = c.idx === selectedIdx && pointIdx === selectedActivationPointIdx;
+      if (isCur) {{
+        curScore = score;
+        curEntry = {{ camIdx: c.idx, pointIdx, cam: c, point, score }};
+      }}
+      if (score < bestScore - 1e-9) {{
+        bestScore = score;
+        best = {{ camIdx: c.idx, pointIdx, cam: c, point, score }};
+      }}
+    }}
+  }}
+  if (curEntry && curScore <= bestScore + 1e-9) return curEntry;
+  return best;
+}}
+
+function prefetchNextCameraMesh(activeCamIdx, activePointIdx) {{
+  if (location.protocol === "file:") return;
+  const anchors = getSortedNonDeletedAnchors();
+  if (anchors.length < 2) return;
+  const posIdx = anchors.findIndex(a => a.c.idx === activeCamIdx && a.pointIdx === activePointIdx);
+  if (posIdx < 0) return;
+  for (let offset = 1; offset < anchors.length; offset++) {{
+    const nextCam = anchors[(posIdx + offset) % anchors.length].c;
+    if (nextCam.idx !== activeCamIdx) {{
+      prefetchGmtMeshForCam(nextCam);
+      break;
+    }}
+  }}
+}}
+
+async function prefetchGmtMeshForCam(c) {{
+  if (!c || location.protocol === "file:") return;
+  const useTrees = document.getElementById("chkTrees").checked ? 1 : 0;
+  const fullKey = `${{c.name}}_t${{useTrees}}`;
+  if (meshCache.has(fullKey) || meshPrefetchInFlight.has(fullKey)) return;
+  meshPrefetchInFlight.add(fullKey);
+  try {{
+    const pos = getCameraWorldPos(c);
+    const meshR = (c.dy_r || 0) > 14 ? 320 : 230;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}`;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const ab = await resp.arrayBuffer();
+    const dv = new DataView(ab);
+    const opaqueCnt = dv.getUint32(0, true);
+    const treeCnt = dv.getUint32(4, true);
+    const floats = new Float32Array(ab, 8);
+    if (meshCache.size >= MAX_MESH_CACHE) meshCache.delete(meshCache.keys().next().value);
+    meshCache.set(fullKey, {{ opaqueCnt, treeCnt, floats }});
+  }} catch (_err) {{
+  }} finally {{
+    meshPrefetchInFlight.delete(fullKey);
+  }}
+}}
+
+function stopPerCamPlay() {{
+  if (playTimer) {{
+    clearInterval(playTimer);
+    playTimer = null;
+  }}
+  const btn = document.getElementById("btnPlay");
+  if (btn) btn.textContent = "Play";
+}}
+
+function stopCircuitPlayback() {{
+  circuitPlaying = false;
+  const btn = document.getElementById("btnLapPlay");
+  if (btn) btn.textContent = "Play Lap";
+}}
+
+function updateCircuitBarVisuals(state, win = null) {{
+  const pct = (state.lapFrac * 100).toFixed(2) + "%";
+  const scrubEl = document.getElementById("lapScrub");
+  const fillEl = document.getElementById("lapScrubFill");
+  const thumbEl = document.getElementById("lapScrubThumb");
+  const hudEl = document.getElementById("lapHud");
+  if (scrubEl) scrubEl.value = String(Math.round(state.lapFrac * 1000));
+  if (fillEl) fillEl.style.width = pct;
+  if (thumbEl) thumbEl.style.left = pct;
+  if (hudEl) {{
+    if (!DATA.loaded || !DATA.track_s?.length) {{
+      hudEl.textContent = "Load a track to enable lap playback";
+    }} else {{
+      const distKm = (state.lapDistM / 1000).toFixed(2);
+      const totalKm = (state.totalLen / 1000).toFixed(2);
+      const camLabel = win?.cam ? ` · ${{win.cam.name}} (${{win.cam.type === "StaticCam" ? "Static" : (win.cam.tier === "helicam" ? "Heli" : "Track")}})` : (cams.length ? "" : " · No cameras");
+      hudEl.textContent = `${{state.sector.label}} · ${{distKm}} / ${{totalKm}} km${{camLabel}}`;
+    }}
+  }}
+}}
+
+function applyCircuitLapPosition(rawFrac, {{ wrap = false, now = performance.now(), followCamera = true }} = {{}}) {{
+  if (!DATA.loaded || !DATA.track_s || !DATA.track_s.length) return false;
+  const f = wrap ? (((Number(rawFrac) || 0) % 1.0) + 1.0) % 1.0 : Math.max(0, Math.min(0.9999, Number(rawFrac) || 0));
+  circuitLapFrac = f;
+  circuitCarActive = true;
+  const state = getCircuitStateAtFrac(f);
+  circuitCarWpOverride = state.wpFloat;
+  const win = resolveCircuitActiveCamera(state.carPos);
+
+  if (followCamera && win) {{
+    if (win.camIdx !== selectedIdx || win.pointIdx !== selectedActivationPointIdx || selectedIdxs.size > 1) {{
+      selectingFromCircuitPlayback = true;
+      try {{
+        selectCam(win.camIdx, false, false, win.pointIdx);
+      }} finally {{
+        selectingFromCircuitPlayback = false;
+      }}
+      prefetchNextCameraMesh(win.camIdx, win.pointIdx);
+    }}
+    const ap = win.point || getActivationPoints(win.cam)[0] || {{ seg_s: win.cam.seg_s, seg_e: win.cam.seg_e }};
+    const segS = ap.seg_s ?? win.cam.seg_s ?? 0;
+    const segE = ap.seg_e ?? win.cam.seg_e ?? 0;
+    const spanWps = ((segE - segS) % N_WP + N_WP) % N_WP;
+    const deltaWps = ((state.wpFloat - segS) % N_WP + N_WP) % N_WP;
+    const camFrac = Math.max(0, Math.min(1, deltaWps / Math.max(spanWps, 8)));
+    circuitCamFracOverride = camFrac;
+    const carScrubEl = document.getElementById("carScrub");
+    if (carScrubEl) carScrubEl.value = String(Math.round(camFrac * 100));
+  }} else {{
+    circuitCamFracOverride = null;
+  }}
+
+  updateCircuitBarVisuals(state, win);
+  draw(now);
+  renderPeek(now);
+  return true;
+}}
+
+function stepCircuitPlayback(dtSec, now = performance.now()) {{
+  if (!circuitPlaying || !DATA.loaded || !DATA.track_s || !DATA.track_s.length) return false;
+  const speedMult = parseFloat(document.getElementById("lapSpeed")?.value) || 1.0;
+  const totalLen = Math.max(1.0, DATA.track_len_exact_m || DATA.track_len_m || 1.0);
+  const deltaFrac = (CIRCUIT_BASE_SPEED_MPS * speedMult * Math.max(0, dtSec)) / totalLen;
+  return applyCircuitLapPosition(circuitLapFrac + deltaFrac, {{ wrap: true, now, followCamera: true }});
+}}
 
 if (gl) {{
   const vsSrc = `
@@ -2982,13 +3355,18 @@ function computeEyeAndTarget(c) {{
   const segE = ap.seg_e ?? c.seg_e;
   const spanWps = ((segE - segS) % N_WP + N_WP) % N_WP;
   const frac = (parseFloat(document.getElementById("carScrub").value) || 0) / 100.0;
-  const carWp = (segS + frac * Math.max(spanWps, 8)) % N_WP;
+  const carWp = circuitCarWpOverride !== null
+    ? circuitCarWpOverride
+    : (segS + frac * Math.max(spanWps, 8)) % N_WP;
   const carPos = wpPoint(carWp);
   const cType = document.getElementById("ovType").value;
 
+  const pathFrac = (circuitCarWpOverride !== null && circuitCamFracOverride !== null)
+    ? circuitCamFracOverride
+    : frac;
   let baseEye = c.pos;
   if (c.ctrl_pts && c.ctrl_pts.length >= 2 && (parseFloat(document.getElementById("ovMovRate").value) || 0) > 0 && !isNudgedOrFree()) {{
-    baseEye = samplePathAt(c.ctrl_pts, frac) || c.pos;
+    baseEye = samplePathAt(c.ctrl_pts, pathFrac) || c.pos;
   }}
   const eyeW = [baseEye[0] + dx, baseEye[1] + dy, baseEye[2] + dz];
   let tgtW;
@@ -3084,6 +3462,7 @@ function renderPeek(now = performance.now()) {{
 
 async function loadLocalGmtMeshAt(pos, cacheKey) {{
   const statusEl = document.getElementById("meshStatus");
+  const reqSeq = ++activeMeshReqSeq;
   if (location.protocol === "file:") {{
     gmtOpaqueVerts = 0; gmtTreeVerts = 0;
     statusEl.textContent = "Road+car preview (use --serve for GMTs)";
@@ -3111,12 +3490,14 @@ async function loadLocalGmtMeshAt(pos, cacheKey) {{
     const opaqueCnt = dv.getUint32(0, true);
     const treeCnt = dv.getUint32(4, true);
     const floats = new Float32Array(ab, 8);
-    if (meshCache.size >= 16) meshCache.delete(meshCache.keys().next().value);
+    if (meshCache.size >= MAX_MESH_CACHE) meshCache.delete(meshCache.keys().next().value);
     meshCache.set(fullKey, {{ opaqueCnt, treeCnt, floats }});
+    if (reqSeq !== activeMeshReqSeq) return;
     uploadGmt(opaqueCnt, treeCnt, floats);
     lastMeshEye = [...pos];
     statusEl.textContent = `3D GMT: ${{(opaqueCnt + treeCnt).toLocaleString()}} tris (${{treeCnt.toLocaleString()}} trees)`;
   }} catch (_err) {{
+    if (reqSeq !== activeMeshReqSeq) return;
     gmtOpaqueVerts = 0; gmtTreeVerts = 0;
     statusEl.textContent = "Road+car preview (mesh API offline)";
   }}
@@ -3348,6 +3729,12 @@ function freeCamTick(now) {{
     document.getElementById("fsSpeedLabel").textContent = keysDown.has("ShiftLeft") ? "FAST" : (keysDown.has("ControlLeft") ? "SLOW" : "NORMAL");
   }}
   let drewPeekThisTick = moveActive && previewActive() && Boolean(cams[selectedIdx]);
+  if (circuitPlaying && !document.hidden) {{
+    if (stepCircuitPlayback(dt, now)) {{
+      drewMapThisTick = true;
+      drewPeekThisTick = true;
+    }}
+  }}
   if (
     !drewMapThisTick &&
     swapRiskPointCount > 0 &&
@@ -3527,6 +3914,11 @@ function renderList() {{
 }}
 
 function handleCamClick(idx, ev = null, doFocus = true) {{
+  if (!selectingFromCircuitPlayback) {{
+    stopCircuitPlayback();
+    circuitCarWpOverride = null;
+    circuitCamFracOverride = null;
+  }}
   if (!cams.length || idx < 0 || idx >= cams.length) {{
     selectedIdxs = new Set();
     selectCam(-1, false);
@@ -3646,7 +4038,7 @@ function resetBulkClipFarInput() {{
   }}
 }}
 
-function selectCam(idx, doFocus, preserveMulti = false) {{
+function selectCam(idx, doFocus, preserveMulti = false, actPointIdx = 0) {{
   lookDragging = false;
   lookDragged = false;
   manualWheelFov = false;
@@ -3672,7 +4064,7 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   }}
 
   selectedIdx = idx;
-  selectedActivationPointIdx = 0;
+  selectedActivationPointIdx = Math.max(0, Number(actPointIdx) || 0);
   if (!preserveMulti) {{
     selectedIdxs = new Set([idx]);
     lastPivotIdx = idx;
@@ -4094,6 +4486,9 @@ document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", asyn
   const g = parseInt(b.dataset.g, 10);
   if (g === ACTIVE_GROUP) return;
   if (location.protocol === "file:") return;
+  stopCircuitPlayback();
+  circuitCarWpOverride = null;
+  circuitCamFracOverride = null;
   const curHist = ensureGroupHistory(ACTIVE_GROUP);
   if (curHist.index >= 0 && curHist.stack.length) {{
     curHist.stack[curHist.index] = buildHistorySnapshot(curHist.stack[curHist.index].label || "Edit", curHist.stack[curHist.index].coalesceKey);
@@ -4651,7 +5046,12 @@ document.getElementById("btnWide3d").addEventListener("click", () => {{
 }});
 document.getElementById("btnFullscreen").addEventListener("click", toggleFullscreen);
 document.getElementById("btnExitFs").addEventListener("click", () => document.exitFullscreen());
-document.getElementById("carScrub").addEventListener("input", () => renderPeek());
+document.getElementById("carScrub").addEventListener("input", () => {{
+  stopCircuitPlayback();
+  circuitCarWpOverride = null;
+  circuitCamFracOverride = null;
+  renderPeek();
+}});
 ["ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovClipFar","ovType","ovFlags","ovMovRate"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => {{
     const c = cams[selectedIdx];
@@ -4736,8 +5136,11 @@ document.getElementById("ovChasePath").addEventListener("change", () => {{
 document.getElementById("btnPlay").addEventListener("click", () => {{
   const btn = document.getElementById("btnPlay");
   if (playTimer) {{
-    clearInterval(playTimer); playTimer = null; btn.textContent = "Play";
+    stopPerCamPlay();
   }} else {{
+    stopCircuitPlayback();
+    circuitCarWpOverride = null;
+    circuitCamFracOverride = null;
     setFreeLook(false);
     btn.textContent = "Pause";
     playTimer = setInterval(() => {{
@@ -4746,6 +5149,34 @@ document.getElementById("btnPlay").addEventListener("click", () => {{
       renderPeek();
     }}, 35);
   }}
+}});
+
+document.getElementById("btnLapPlay").addEventListener("click", () => {{
+  if (!DATA.loaded || !DATA.track_s || !DATA.track_s.length) return;
+  const btn = document.getElementById("btnLapPlay");
+  if (circuitPlaying) {{
+    stopCircuitPlayback();
+    const state = getCircuitStateAtFrac(circuitLapFrac);
+    updateCircuitBarVisuals(state, resolveCircuitActiveCamera(state.carPos));
+    draw();
+  }} else {{
+    stopPerCamPlay();
+    setFreeLook(false);
+    circuitPlaying = true;
+    btn.textContent = "Pause Lap";
+    applyCircuitLapPosition(circuitLapFrac, {{ wrap: true, followCamera: true }});
+  }}
+}});
+
+document.getElementById("btnLapReset").addEventListener("click", () => {{
+  if (!DATA.loaded || !DATA.track_s || !DATA.track_s.length) return;
+  applyCircuitLapPosition(0.0, {{ wrap: false, followCamera: true }});
+}});
+
+document.getElementById("lapScrub").addEventListener("input", e => {{
+  if (!DATA.loaded || !DATA.track_s || !DATA.track_s.length) return;
+  const raw = Math.max(0, Math.min(1000, parseFloat(e.target.value) || 0));
+  applyCircuitLapPosition(raw / 1000.0, {{ wrap: false, followCamera: true }});
 }});
 
 document.getElementById("btnSaveDraft").addEventListener("click", saveStudioEdits);
@@ -5013,9 +5444,16 @@ function hydrateTrackPayload(payload) {{
     restoreOfflineDraftIfAvailable(ACTIVE_GROUP);
   }}
   meshCache.clear();
+  meshPrefetchInFlight.clear();
   lastMeshEye = null;
   gmtOpaqueVerts = 0;
   gmtTreeVerts = 0;
+  stopCircuitPlayback();
+  stopPerCamPlay();
+  circuitLapFrac = 0.0;
+  circuitCarActive = false;
+  circuitCarWpOverride = null;
+  circuitCamFracOverride = null;
   regenHighlight = new Set();
   selectedIdx = 0;
   selectedIdxs = cams.length ? new Set([0]) : new Set();
@@ -5026,6 +5464,9 @@ function hydrateTrackPayload(payload) {{
   updateSwapRisk();
   resetGroupHistory(ACTIVE_GROUP, true);
   refreshHeaderAndSummary();
+  renderCircuitSectorBar();
+  const initSt = getCircuitStateAtFrac(0);
+  updateCircuitBarVisuals(initSt, resolveCircuitActiveCamera(initSt.carPos));
   fitLap();
   selectCam(0, false);
   loadVisibleGroupOverlays();
@@ -5084,6 +5525,9 @@ if (location.protocol === "file:") {{
 updateSwapRisk();
 resetGroupHistory(ACTIVE_GROUP, true);
 refreshHeaderAndSummary();
+renderCircuitSectorBar();
+const bootState = getCircuitStateAtFrac(0);
+updateCircuitBarVisuals(bootState, resolveCircuitActiveCamera(bootState.carPos));
 resize();
 fitLap();
 selectCam(0, false);
@@ -5358,6 +5802,7 @@ class ViewerSession:
                 "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(self.track), 2).tolist(),
                 "track_s": np.round(self.track.s, 3).tolist(),
                 "track_hp": hp_sub.astype(int).tolist(),
+                "sectors": cam_gen.get_track_timing_sectors(self.track),
                 "g1_xz": np.round(self.g1_positions[:, [0, 2]], 1).tolist() if len(self.g1_positions) else [],
                 "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
                 "cams": cams,

@@ -2595,6 +2595,350 @@ sandbox.globalThis = sandbox;
             )
             self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
 
+    def test_parse_aiw_timing_sectors_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            n = 36
+            r = 50.0
+            # Test 1: wp[0] just before S/F (sector 2), wp[1] = S/F (sector 0), S2 at wp 8, S3 at wp 22
+            lines = [
+                "[Waypoint]",
+                "sector_1_length=120.0",
+                "sector_2_length=250.0",
+            ]
+            s_acc = 0.0
+            pts = [
+                [r * math.cos(2.0 * math.pi * i / n), 0.0, r * math.sin(2.0 * math.pi * i / n)]
+                for i in range(n)
+            ]
+            for i in range(n):
+                if i == 0:
+                    sid, lap_d = 2, 310.0
+                elif i < 8:
+                    sid = 0
+                    lap_d = s_acc
+                elif i < 22:
+                    sid = 1
+                    lap_d = s_acc
+                else:
+                    sid = 2
+                    lap_d = s_acc
+                lines.append(f"wp_pos=({pts[i][0]:.3f},{pts[i][1]:.3f},{pts[i][2]:.3f})")
+                lines.append(f"wp_score=({sid},{lap_d:.3f})")
+                lines.append("wp_branchID=(0)")
+                if i > 0:
+                    next_p = pts[(i + 1) % n]
+                    s_acc += math.dist(pts[i], next_p)
+            aiw_wp_score = td_path / "wp_score.aiw"
+            aiw_wp_score.write_text("\n".join(lines), encoding="utf-8")
+            track1 = rf2_cam_gen.parse_aiw_main_branch(aiw_wp_score)
+            sec1 = rf2_cam_gen.get_track_timing_sectors(track1)
+            self.assertEqual(sec1["source"], "aiw_wp_score")
+            self.assertEqual(sec1["boundaries_wp"], [1, 8, 22])
+            self.assertEqual([s["label"] for s in sec1["sectors"]], ["S1", "S2", "S3"])
+            self.assertAlmostEqual(sum(s["len_m"] for s in sec1["sectors"]), track1.total_len, places=1)
+
+            # Test 2: header sector_1_length / sector_2_length without wp_score
+            lines_hdr = ["[Waypoint]", "sector_1_length=95.0", "sector_2_length=210.0"]
+            for p in pts:
+                lines_hdr.append(f"wp_pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})")
+                lines_hdr.append("wp_branchID=(0)")
+            aiw_hdr = td_path / "header_only.aiw"
+            aiw_hdr.write_text("\n".join(lines_hdr), encoding="utf-8")
+            track2 = rf2_cam_gen.parse_aiw_main_branch(aiw_hdr)
+            sec2 = rf2_cam_gen.get_track_timing_sectors(track2)
+            self.assertEqual(sec2["source"], "aiw_header")
+            self.assertAlmostEqual(sec2["sectors"][0]["end_lap_m"], 95.0, delta=6.0)
+            self.assertAlmostEqual(sec2["sectors"][1]["end_lap_m"], 210.0, delta=6.0)
+
+            # Test 3: no sector info -> clean equal-thirds fallback + serialized in HTML review
+            lines_fb = ["[Waypoint]"]
+            for p in pts:
+                lines_fb.append(f"wp_pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})")
+                lines_fb.append("wp_branchID=(0)")
+            aiw_fb = td_path / "fallback.aiw"
+            aiw_fb.write_text("\n".join(lines_fb), encoding="utf-8")
+            track3 = rf2_cam_gen.parse_aiw_main_branch(aiw_fb)
+            sec3 = rf2_cam_gen.get_track_timing_sectors(track3)
+            self.assertEqual(sec3["source"], "fallback")
+            self.assertEqual(len(sec3["sectors"]), 3)
+
+            out_html = td_path / "review.html"
+            rf2_cam_viewer.write_html_review(
+                out_html,
+                track=track1,
+                placed=[],
+                g1_positions=np.empty((0, 3), dtype=np.float64),
+                crowd_pts=np.empty((0, 3), dtype=np.float64),
+            )
+            html_txt = out_html.read_text(encoding="utf-8")
+            self.assertIn('"boundaries_wp":[1,8,22]', html_txt)
+
+    def test_studio_circuit_playback_sectors_switching_and_sync_js(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not installed")
+
+        # 20 WPs around a 1000m loop (50m each), with wp[1] = Start/Finish
+        n_wp = 20
+        step_m = 50.0
+        track_wp_xyz = [[float(i * step_m), 0.0, 0.0] for i in range(n_wp)]
+        track_s = [float(i * step_m) for i in range(n_wp)]
+        sectors = {
+            "source": "aiw_wp_score",
+            "sf_wp": 1,
+            "boundaries_wp": [1, 5, 15],  # S1: 200m, S2: 500m, S3: 300m
+            "sectors": [
+                {"id": 1, "label": "S1", "start_wp": 1, "end_wp": 5, "start_lap_m": 0.0, "end_lap_m": 200.0, "len_m": 200.0, "frac": 0.2},
+                {"id": 2, "label": "S2", "start_wp": 5, "end_wp": 15, "start_lap_m": 200.0, "end_lap_m": 700.0, "len_m": 500.0, "frac": 0.5},
+                {"id": 3, "label": "S3", "start_wp": 15, "end_wp": 1, "start_lap_m": 700.0, "end_lap_m": 1000.0, "len_m": 300.0, "frac": 0.3},
+            ],
+        }
+        cams = [
+            {
+                "idx": 0, "name": "CAM_S1", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+                "pos": [150.0, 5.0, 12.0], "aim": [150.0, 1.0, 0.0],
+                "act": [150.0, 0.0, 0.0], "rad": 20.0, "act_wp": 3, "seg_s": 0, "seg_e": 5,
+                "activation_points": [{"act": [150.0, 0.0, 0.0], "rad": 20.0, "act_wp": 3, "seg_s": 0, "seg_e": 5, "span_m": 250.0}],
+                "km": 0.15, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+                "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+                "dy_g": 2.0, "dy_r": 2.0, "h_dist": 12.0, "vis_m": 250.0, "hp_clr": 50.0,
+                "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+            },
+            {
+                "idx": 1, "name": "CAM_DEL", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+                "pos": [400.0, 5.0, 12.0], "aim": [400.0, 1.0, 0.0],
+                "act": [400.0, 0.0, 0.0], "rad": 60.0, "act_wp": 8, "seg_s": 5, "seg_e": 10,
+                "activation_points": [{"act": [400.0, 0.0, 0.0], "rad": 60.0, "act_wp": 8, "seg_s": 5, "seg_e": 10, "span_m": 250.0}],
+                "km": 0.40, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+                "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+                "dy_g": 2.0, "dy_r": 2.0, "h_dist": 12.0, "vis_m": 250.0, "hp_clr": 50.0,
+                "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+            },
+            {
+                "idx": 2, "name": "CAM_S2_FP", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+                "pos": [450.0, 8.0, 14.0], "aim": [500.0, 1.0, 0.0],
+                "act": [500.0, 0.0, 0.0], "rad": 35.0, "act_wp": 10, "seg_s": 6, "seg_e": 15,
+                "activation_points": [
+                    {"act": [500.0, 0.0, 0.0], "rad": 35.0, "act_wp": 10, "seg_s": 6, "seg_e": 13, "span_m": 350.0},
+                    {"act": [750.0, 0.0, 0.0], "rad": 30.0, "act_wp": 15, "seg_s": 13, "seg_e": 19, "span_m": 300.0},
+                ],
+                "km": 0.50, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+                "clip_near": 0.5, "clip_far": 10000.0, "flags1": 2, "tier": "flightpath",
+                "dy_g": 2.0, "dy_r": 2.0, "h_dist": 14.0, "vis_m": 350.0, "hp_clr": 50.0,
+                "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.25,
+                "anchors": [[450.0, 8.0, 14.0], [550.0, 8.0, 14.0]],
+                "ctrl_pts": [[450.0, 8.0, 14.0], [550.0, 8.0, 14.0]],
+            },
+        ]
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(1),
+            "loaded": True,
+            "display_name": "Circuit Test",
+            "slug": "circuit_test",
+            "track_len_m": 1000.0,
+            "track_len_exact_m": 1000.0,
+            "wp_step_m": step_m,
+            "n_wp": n_wp,
+            "step": 1,
+            "track_xyz": track_wp_xyz,
+            "track_wp_xyz": track_wp_xyz,
+            "track_wp_lr_off": [[0.0, 4.0, 0.0, -4.0] for _ in range(n_wp)],
+            "track_s": track_s,
+            "track_hp": [0] * n_wp,
+            "sectors": sectors,
+            "cams": cams,
+            "overrides": {"CAM_DEL": {"delete": True}},
+        }
+        html_out = rf2_cam_viewer.render_studio_html(payload)
+        self.assertIn('id="circuitPlaybackBar"', html_out)
+        self.assertIn('id="lapScrubSectors"', html_out)
+        self.assertIn('id="btnLapPlay"', html_out)
+
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html_out)))
+        script_m = re.search(r"<script>\n(.*)\n</script>", html_out, re.S)
+        self.assertIsNotNone(script_m)
+        js_code = script_m.group(1)
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const [jsPath, idsJson] = process.argv.slice(2);
+const jsCode = fs.readFileSync(jsPath, "utf8");
+const ids = JSON.parse(idsJson);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...c) => c.forEach(x => s.add(x)),
+    remove: (...c) => c.forEach(x => s.delete(x)),
+    toggle: (c, force) => { if (force === undefined) { if (s.has(c)) s.delete(c); else s.add(c); } else if (force) s.add(c); else s.delete(c); },
+    contains: c => s.has(c),
+  };
+}
+const ctx2d = new Proxy({}, { get: (_t, prop) => (prop === "measureText" ? () => ({ width: 10 }) : () => {}) });
+function makeEl(id = "", extra = {}) {
+  const listeners = {};
+  return {
+    id, value: "", placeholder: "", checked: false, indeterminate: false, disabled: false,
+    textContent: "", innerHTML: "", width: 800, height: 600, clientWidth: 800, clientHeight: 600,
+    style: {}, dataset: {}, validity: { badInput: false }, classList: makeClassList(),
+    setCustomValidity() {}, reportValidity() { return true; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    querySelectorAll() { return []; }, querySelector() { return null; }, focus() {},
+    parentElement: { getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; } },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    getContext(kind) { return kind === "2d" ? ctx2d : null; },
+    ...extra,
+  };
+}
+
+const byId = {};
+for (const id of ids) byId[id] = makeEl(id);
+byId.bkDy.value = "0";
+byId.fpHeightOff.value = "2.0";
+byId.ovMinFov.value = "5";
+byId.ovMaxZoom.value = "0.10";
+byId.wzClipFar.value = "10000";
+byId.lapSpeed.value = "2";
+byId.carScrub.value = "35";
+byId.lapScrub.value = "0";
+
+const grpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const bulkGrpChks = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const tabBtns = [1, 2, 3, 4].map(g => makeEl("", { dataset: { group: String(g) } }));
+const gbtns = [1, 2, 3, 4].map(g => makeEl("", { dataset: { g: String(g) } }));
+const overlayGroupChks = [1, 2, 3, 4].map(g => byId[`chkG${g}`]);
+const fetchCalls = [];
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, Promise, Error,
+  Float32Array, Float64Array, Int32Array, Uint8Array, DataView, ArrayBuffer, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 99, clearInterval: () => {},
+  requestAnimationFrame: () => 1, performance: { now: () => 0 },
+  fetch: async url => {
+    fetchCalls.push(url);
+    const ab = new ArrayBuffer(8);
+    return { ok: true, json: async () => ({}), arrayBuffer: async () => ab };
+  },
+  URL: { createObjectURL: () => "blob:mock" }, Blob: function Blob() {},
+  alert: () => {}, confirm: () => true,
+  location: { protocol: "http:" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  document: {
+    body: makeEl("body"), hidden: false, fullscreenElement: null,
+    getElementById: id => byId[id] || (byId[id] = makeEl(id)),
+    querySelectorAll(sel) {
+      if (sel === ".grp-chk") return grpChks;
+      if (sel === ".bulk-grp-chk") return bulkGrpChks;
+      if (sel === ".gbtn") return gbtns;
+      if (sel === ".overlay-bar input[id^='chkG']") return overlayGroupChks;
+      return [];
+    },
+    querySelector: () => null, addEventListener: () => {},
+  },
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.addEventListener = () => {};
+sandbox.globalThis = sandbox;
+
+(async () => {
+  vm.runInNewContext(
+    jsCode + "\nglobalThis.__cpState = () => ({ circuitPlaying, circuitLapFrac, circuitCarActive, circuitCarWpOverride, circuitCamFracOverride, selectedIdx, selectedActivationPointIdx, playTimer, meshCacheSize: meshCache.size });",
+    sandbox
+  );
+
+  // 1. AIW sector bar rendered proportional flex segments for S1/S2/S3
+  const secHtml = byId.lapScrubSectors.innerHTML;
+  assert.ok(secHtml.includes("S1 · 0.20km"), secHtml);
+  assert.ok(secHtml.includes("S2 · 0.50km"), secHtml);
+  assert.ok(secHtml.includes("S3 · 0.30km"), secHtml);
+  assert.ok(secHtml.includes("flex:200 0 0%"), secHtml);
+  assert.ok(secHtml.includes("flex:500 0 0%"), secHtml);
+  assert.ok(secHtml.includes("flex:300 0 0%"), secHtml);
+
+  // 2. Starting per-camera Play then clicking Play Lap mutually stops per-camera Play and clears Free-Look
+  byId.chkFreeLook.checked = true;
+  byId.chkFreeLookBar.checked = true;
+  byId.btnPlay.dispatch("click");
+  assert.ok(sandbox.__cpState().playTimer !== null);
+  byId.btnLapPlay.dispatch("click");
+  let st = sandbox.__cpState();
+  assert.strictEqual(st.circuitPlaying, true);
+  assert.strictEqual(st.playTimer, null);
+  assert.strictEqual(byId.btnPlay.textContent, "Play");
+  assert.strictEqual(byId.btnLapPlay.textContent, "Pause Lap");
+  assert.strictEqual(byId.chkFreeLook.checked, false);
+  assert.strictEqual(st.selectedIdx, 0); // CAM_S1 at S/F
+  assert.ok(byId.lapHud.textContent.startsWith("S1 · "), byId.lapHud.textContent);
+
+  // 3. Advancing playback: at speed 2x (90 m/s), 4.0s advances +360m -> lapDist=360m (S2), trackS=410m
+  // CAM_DEL covers x=400 with R=60 but is deleted! Next winner is CAM_S2_FP (act=500, R=35 vs CAM_S1=150, R=20 -> CAM_S2_FP wins!)
+  sandbox.stepCircuitPlayback(4.0, 4000);
+  st = sandbox.__cpState();
+  assert.strictEqual(st.selectedIdx, 2);
+  assert.strictEqual(st.selectedActivationPointIdx, 0);
+  assert.strictEqual(byId.selTitle.textContent, "CAM_S2_FP");
+  assert.ok(byId.lapHud.textContent.startsWith("S2 · "), byId.lapHud.textContent);
+  assert.ok(parseFloat(byId.lapScrubFill.style.width) > 30);
+
+  // 4. Advance further into S3 (dt=4.0s -> +360m -> lapDist=720m -> trackS=770m -> CAM_S2_FP Point 2 at x=750!)
+  sandbox.stepCircuitPlayback(4.0, 8000);
+  st = sandbox.__cpState();
+  assert.strictEqual(st.selectedIdx, 2);
+  assert.strictEqual(st.selectedActivationPointIdx, 1);
+  assert.ok(byId.lapHud.textContent.startsWith("S3 · "), byId.lapHud.textContent);
+
+  // Check prefetch / mesh fetches ran
+  assert.ok(fetchCalls.some(u => u.startsWith("/api/mesh?")), fetchCalls);
+
+  // 5. Manual scrub to 999 stays near end of S3 without wrapping to 0
+  byId.lapScrub.value = "999";
+  byId.lapScrub.dispatch("input");
+  st = sandbox.__cpState();
+  assert.ok(st.circuitLapFrac >= 0.99, String(st.circuitLapFrac));
+  assert.ok(byId.lapHud.textContent.startsWith("S3 · "), byId.lapHud.textContent);
+
+  // 6. Reset to S/F returns to 0
+  byId.btnLapReset.dispatch("click");
+  st = sandbox.__cpState();
+  assert.strictEqual(st.circuitLapFrac, 0);
+  assert.ok(byId.lapHud.textContent.startsWith("S1 · 0.00 / "), byId.lapHud.textContent);
+
+  // 7. Dragging per-camera #carScrub stops circuit playback and clears circuit car override
+  byId.carScrub.value = "60";
+  byId.carScrub.dispatch("input");
+  st = sandbox.__cpState();
+  assert.strictEqual(st.circuitPlaying, false);
+  assert.strictEqual(st.circuitCarWpOverride, null);
+  assert.strictEqual(byId.btnLapPlay.textContent, "Play Lap");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            js_file = td_path / "studio_circuit.js"
+            harness_file = td_path / "harness_circuit.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            chk = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = subprocess.run(
+                [node_exe, str(harness_file), str(js_file), json.dumps(ids)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

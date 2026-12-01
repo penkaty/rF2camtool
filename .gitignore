@@ -10,6 +10,7 @@ build/
 *.egg-info/
 
 # Local caches, generated reviews & track backups
+.codegraph/
 cache/
 _backups/
 .env
