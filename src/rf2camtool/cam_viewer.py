@@ -13,6 +13,7 @@ import sys
 import threading
 import webbrowser
 from dataclasses import asdict
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -432,10 +433,15 @@ def empty_studio_payload(active_group: int = 2) -> dict:
             "path_move_mode": "chase",
         },
         "track_xyz": [],
+        "track_wp_lr_off": [],
         "track_hp": [],
         "g1_xz": [],
         "crowd_xz": [],
         "cams": [],
+        "overrides": {},
+        "has_draft": False,
+        "draft_saved_at": "",
+        "draft_groups": [],
     }
 
 
@@ -455,6 +461,8 @@ def write_html_review(
     gen_params: dict | None = None,
 ) -> None:
     """Generate a single-file track-agnostic HTML5 Canvas + WebGL 3D camera studio file."""
+    from rf2camtool import cam_gen
+
     step = max(1, int(round(10.0 / getattr(track, "wp_step_m", 5.0))))
     pts_sub = track.pts[::step]
     hp_sub = track.is_hairpin[::step]
@@ -485,11 +493,16 @@ def write_html_review(
         "gen_params": gp,
         "track_xyz": np.round(pts_sub, 2).tolist(),
         "track_wp_xyz": np.round(track.pts, 2).tolist(),
+        "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(track), 2).tolist(),
         "track_s": np.round(track.s, 3).tolist(),
         "track_hp": hp_sub.astype(int).tolist(),
         "g1_xz": np.round(g1_positions[:, [0, 2]], 1).tolist() if len(g1_positions) else [],
         "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
         "cams": cam_records,
+        "overrides": {},
+        "has_draft": False,
+        "draft_saved_at": "",
+        "draft_groups": [],
     }
     html = render_studio_html(payload)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -533,10 +546,14 @@ def render_studio_html(payload: dict) -> str:
   .filters {{ display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 10px; border-bottom: 1px solid #30363d; }}
   .btn {{ background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 5px; padding: 4px 8px; font-size: 11px; cursor: pointer; }}
   .btn:hover {{ background: #30363d; }}
+  .btn:disabled {{ opacity: 0.4; cursor: default; pointer-events: none; }}
   .btn.active {{ background: #1f6feb; color: #fff; border-color: #388bfd; }}
   .btn-warn.active {{ background: #d29922; color: #000; border-color: #e3b341; font-weight: 600; }}
   .btn-primary {{ background: #238636; border-color: #2ea043; color: #fff; font-weight: 600; padding: 5px 10px; font-size: 12px; }}
   .btn-primary:hover {{ background: #2ea043; }}
+  .btn-save {{ background: #1f6feb; border-color: #388bfd; color: #fff; font-weight: 600; padding: 5px 10px; font-size: 12px; }}
+  .btn-save:hover {{ background: #388bfd; }}
+  .dirty-dot {{ color: #d29922; font-weight: 700; }}
   #search {{ width: calc(100% - 20px); margin: 6px 10px 2px; padding: 5px 8px; background: #0d1117; border: 1px solid #30363d; border-radius: 5px; color: #e6edf3; font-size: 12px; }}
   .list {{ flex: 1; overflow-y: auto; padding: 4px 8px; }}
   .item {{ padding: 6px 8px; border-radius: 6px; margin-bottom: 3px; cursor: pointer; border: 1px solid transparent; font-size: 12px; }}
@@ -556,7 +573,11 @@ def render_studio_html(payload: dict) -> str:
   .b-crowd {{ background: #238636; color: #fff; }}
   .b-shared {{ background: #f0883e; color: #000; }}
   .b-del {{ background: #da3633; color: #fff; }}
+  .b-swap {{ background: #da3633; color: #fff; }}
   .b-flag {{ background: #30363d; color: #c9d1d9; }}
+  .btn-swap-alert {{ border-color: #f85149; color: #ff7b72; }}
+  .btn-swap-alert.active {{ background: #da3633; color: #fff; border-color: #ff7b72; }}
+  .swap-warn {{ margin: 4px 0 8px; padding: 6px 8px; border-radius: 5px; border: 1px solid #f85149; background: rgba(248,81,73,0.14); color: #ffb4ae; font-size: 11px; line-height: 1.35; }}
   #canvasWrap {{ position: relative; background: #0b0e12; overflow: hidden; }}
   #map {{ display: block; width: 100%; height: 100%; cursor: grab; }}
   #map.draw-mode, #map.add-camera-mode {{ cursor: crosshair; }}
@@ -670,6 +691,7 @@ def render_studio_html(payload: dict) -> str:
     <button class="btn" data-f="shared">Shared</button>
     <button class="btn" data-f="crowd">Crowd</button>
     <button class="btn" data-f="tight">Tight</button>
+    <button class="btn" data-f="swap" id="btnFilterSwap">Swap Risk</button>
   </div>
   <div id="camList" class="list"></div>
 </div>
@@ -690,7 +712,7 @@ def render_studio_html(payload: dict) -> str:
     <button class="btn" id="btnNewFpCam">+ New Flightpath Cam</button>
     <button class="btn" id="btnAddCamera">+ New Camera</button>
   </div>
-  <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking</div>
+  <div id="mapLegend" class="legend">Wheel: Zoom · Drag: Pan · Drag Selected Cam/Act Pt · Click/Ctrl+Click: Select (Multi) · Green=Crowd · Purple=StaticCam · Blue=Flightpath · Teal=Helicam · Cyan=Tracking · Pulsing Red=Swap Risk</div>
 </div>
 
 <div class="panel panel-right">
@@ -700,6 +722,8 @@ def render_studio_html(payload: dict) -> str:
       <div id="selSub" class="stats">Click any list item or map marker</div>
     </div>
     <div style="display:flex;gap:4px;">
+      <button class="btn" id="btnUndo" title="Undo (Ctrl+Z)" disabled>Undo</button>
+      <button class="btn" id="btnRedo" title="Redo (Ctrl+Y)" disabled>Redo</button>
       <button class="btn" id="btnWide3d">Expand 3D</button>
       <button class="btn" id="btnFullscreen">Fullscreen (F)</button>
     </div>
@@ -714,7 +738,8 @@ def render_studio_html(payload: dict) -> str:
       </div>
       <div class="fs-card">
         <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="chkFreeLook" /> Free-Look</label>
-        <button class="btn" id="btnUndo3d">Undo</button>
+        <button class="btn" id="btnUndo3d" title="Undo (Ctrl+Z)" disabled>Undo</button>
+        <button class="btn" id="btnRedo3d" title="Redo (Ctrl+Y)" disabled>Redo</button>
         <button class="btn" id="btnReset3d">Reset</button>
         <button class="btn" id="btnSnapPath3d">Snap Path Pt</button>
         <button class="btn" id="btnExitFs">Exit (Esc)</button>
@@ -757,6 +782,7 @@ def render_studio_html(payload: dict) -> str:
       <div class="field"><label>Act WP</label><input type="number" step="1" id="ovActWp" /></div>
       <div class="field"><label>Activation radius (m)</label><input type="number" step="0.5" min="0.1" id="ovActRadius" /></div>
     </div>
+    <div id="ovSwapWarn" class="swap-warn" style="display:none;"></div>
     <div class="row2">
       <div class="field"><label>Motion Flags</label>
         <select id="ovFlags">
@@ -800,8 +826,7 @@ def render_studio_html(payload: dict) -> str:
     </div>
 
     <div style="display:flex; gap:6px; margin-top:6px;">
-      <button class="btn btn-primary" id="btnSaveOv" style="flex:1;">Queue Override</button>
-      <button class="btn" id="btnDelCam" style="color:#f85149;">Toggle Delete</button>
+      <button class="btn" id="btnDelCam" style="color:#f85149; flex:1;">Toggle Delete</button>
     </div>
   </div>
   <div class="form-body" id="bulkInspectorBody" style="display:none;">
@@ -819,8 +844,9 @@ def render_studio_html(payload: dict) -> str:
       <label><input type="checkbox" class="bulk-grp-chk" data-g="3" /> G3</label>
       <label><input type="checkbox" class="bulk-grp-chk" data-g="4" /> G4</label>
     </div>
-    <div style="display:flex;gap:6px;margin-bottom:8px;">
+    <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
       <button class="btn btn-primary" id="btnRegenSelected" style="flex:1;">Regenerate Selected (0)</button>
+      <button class="btn" id="btnBulkResolveSwap" style="display:none;border-color:#f85149;color:#ff7b72;">Auto-Resolve Swap Risks</button>
       <button class="btn" id="btnBulkDel" style="color:#f85149;">Delete Selected</button>
       <button class="btn" id="btnBulkRestore">Restore</button>
     </div>
@@ -856,8 +882,12 @@ def render_studio_html(payload: dict) -> str:
   </div>
   <div id="inspectorFooter" class="footer-actions" style="display:none;">
     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+      <button class="btn btn-save" id="btnSaveDraft" style="flex:1;" title="Save studio edits draft without writing .CAM/.MAS (Ctrl+S)">Save Studio Edits</button>
       <button class="btn btn-primary" id="btnApplyCam" style="flex:1;">Apply &amp; Save .CAM</button>
-      <button class="btn" id="btnDownloadOv">Export overrides.json</button>
+    </div>
+    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:5px;">
+      <button class="btn" id="btnDiscardDraft" style="display:none;color:#f85149;">Discard Saved Draft</button>
+      <button class="btn" id="btnDownloadOv" style="flex:1;">Export overrides.json</button>
     </div>
     <div id="ovCount" class="stats" style="margin-top:5px;">0 overrides queued</div>
   </div>
@@ -1023,8 +1053,15 @@ let N_WP = DATA.n_wp;
 let STEP = DATA.step;
 let ACTIVE_GROUP = DATA.active_group || 2;
 let GROUP_COUNTS = DATA.group_counts || {{ "1": 0, "2": cams.length, "3": 0, "4": 0 }};
-const overrides = {{}};
-const undoStack = [];
+let overrides = {{ ...(DATA.overrides || {{}}) }};
+let historyByGroup = {{}};
+let draftMeta = {{
+  [String(ACTIVE_GROUP)]: {{
+    has_draft: Boolean(DATA.has_draft),
+    saved_at: DATA.draft_saved_at || "",
+  }},
+}};
+const MAX_HISTORY_STEPS = 80;
 let filterMode = "all";
 let searchQ = "";
 let selectedIdx = 0;
@@ -1038,6 +1075,304 @@ let lastMeshEye = null;
 let meshFetchTimer = null;
 let manualWheelFov = false;
 let regenHighlight = new Set();
+
+function getCameraWorldPos(c) {{
+  if (!c || !c.pos) return [0, 0, 0];
+  const ov = overrides[c.name];
+  const dx = ov ? (Number(ov.dx) || 0) : 0;
+  const dy = ov ? (Number(ov.dy) || 0) : 0;
+  const dz = ov ? (Number(ov.dz) || 0) : 0;
+  return [c.pos[0] + dx, c.pos[1] + dy, c.pos[2] + dz];
+}}
+
+function scheduleGmtMeshRefresh(eyeW, tag = "move") {{
+  if (!eyeW) return;
+  if (lastMeshEye && Math.hypot(eyeW[0] - lastMeshEye[0], eyeW[1] - lastMeshEye[1], eyeW[2] - lastMeshEye[2]) <= 60.0) {{
+    return;
+  }}
+  clearTimeout(meshFetchTimer);
+  meshFetchTimer = setTimeout(() => loadLocalGmtMeshAt([...eyeW], tag), 150);
+}}
+
+function updateSelectedMetrics(c) {{
+  const el = document.getElementById("selMetrics");
+  if (!el || !c) return;
+  const ov = overrides[c.name] || {{}};
+  const dyOff = Number(ov.dy) || 0;
+  const effPos = getCameraWorldPos(c);
+  const dyG = (typeof c._live_ground_y === "number")
+    ? Number((effPos[1] - c._live_ground_y).toFixed(2))
+    : Number(((c.dy_g ?? 0) + dyOff).toFixed(2));
+  const dyR = Number(((c.dy_r ?? 0) + dyOff).toFixed(2));
+  const pts = getActivationPoints(c);
+  const ap = pts[selectedActivationPointIdx] || pts[0] || {{ rad: c.rad, span_m: c.vis_m }};
+  const actPos = ap.act || c.act || effPos;
+  const hDist = Number(Math.hypot(effPos[0] - actPos[0], effPos[2] - actPos[2]).toFixed(2));
+  const visM = Number((ap.span_m ?? c.vis_m ?? 0).toFixed(1));
+  const radM = Number((ap.rad ?? c.rad ?? 14).toFixed(2));
+  el.innerHTML = `
+    <div><span>Eye/Ground</span><b>${{dyG >= 0 ? '+' : ''}}${{dyG}}m</b></div>
+    <div><span>Eye/Road</span><b>${{dyR >= 0 ? '+' : ''}}${{dyR}}m</b></div>
+    <div><span>Horiz Dist</span><b>${{hDist}}m</b></div>
+    <div><span>LOS Span</span><b>${{visM}}m</b></div>
+    <div><span>Act Radius</span><b>${{radM}}m</b></div>
+    <div><span>Foliage Hints</span><b>${{c.fol_hits ?? 0}}</b></div>
+  `;
+}}
+
+function stripTransientRiskFromCams(camList) {{
+  return (camList || []).map(c => {{
+    const cp = JSON.parse(JSON.stringify(c));
+    delete cp.has_swap_risk;
+    if (Array.isArray(cp.activation_points)) {{
+      for (const pt of cp.activation_points) delete pt.swap_risk;
+    }}
+    return cp;
+  }});
+}}
+
+function cloneOverridesMap(ovMap) {{
+  return JSON.parse(JSON.stringify(ovMap || {{}}));
+}}
+
+function ensureGroupHistory(group = ACTIVE_GROUP) {{
+  const key = String(group);
+  if (!historyByGroup[key]) {{
+    historyByGroup[key] = {{ stack: [], index: -1, savedIndex: -1 }};
+  }}
+  return historyByGroup[key];
+}}
+
+function buildHistorySnapshot(label = "Edit", coalesceKey = null) {{
+  return {{
+    label,
+    coalesceKey,
+    ts: Date.now(),
+    cams: stripTransientRiskFromCams(cams),
+    overrides: cloneOverridesMap(overrides),
+    selectedIdx,
+    selectedIdxs: Array.from(selectedIdxs),
+    selectedActivationPointIdx,
+    selectedAnchorIdx,
+  }};
+}}
+
+function resetGroupHistory(group = ACTIVE_GROUP, markSaved = true) {{
+  const key = String(group);
+  const snap = buildHistorySnapshot("Initial", null);
+  historyByGroup[key] = {{
+    stack: [snap],
+    index: 0,
+    savedIndex: markSaved ? 0 : -1,
+  }};
+  updateHistoryUI();
+}}
+
+function commitHistory(label = "Edit", opts = {{}}) {{
+  const hist = ensureGroupHistory(ACTIVE_GROUP);
+  if (hist.index < 0 || hist.stack.length === 0) {{
+    resetGroupHistory(ACTIVE_GROUP, false);
+  }}
+  const now = Date.now();
+  const coalesceKey = opts.coalesceKey || null;
+  const coalesceMs = opts.coalesceMs ?? 700;
+  const snap = buildHistorySnapshot(label, coalesceKey);
+  const cur = hist.stack[hist.index];
+  if (
+    coalesceKey &&
+    cur &&
+    cur.coalesceKey === coalesceKey &&
+    (now - cur.ts) <= coalesceMs &&
+    hist.index !== hist.savedIndex
+  ) {{
+    hist.stack[hist.index] = snap;
+  }} else {{
+    if (hist.index < hist.stack.length - 1) {{
+      hist.stack.splice(hist.index + 1);
+      if (hist.savedIndex > hist.index) hist.savedIndex = -1;
+    }}
+    hist.stack.push(snap);
+    if (hist.stack.length > MAX_HISTORY_STEPS) {{
+      hist.stack.shift();
+      if (hist.savedIndex >= 0) hist.savedIndex = Math.max(-1, hist.savedIndex - 1);
+    }}
+    hist.index = hist.stack.length - 1;
+  }}
+  updateHistoryUI();
+}}
+
+function hasAnyUnsavedEdits() {{
+  for (const key of Object.keys(historyByGroup)) {{
+    const h = historyByGroup[key];
+    if (h && h.stack.length > 0 && h.index !== h.savedIndex) return true;
+  }}
+  return false;
+}}
+
+function offlineDraftKey(group = ACTIVE_GROUP) {{
+  return `rf2camtool_draft_${{DATA.slug || 'track'}}_g${{group}}`;
+}}
+
+function restoreOfflineDraftIfAvailable(group = ACTIVE_GROUP) {{
+  if (location.protocol !== "file:") return false;
+  try {{
+    const raw = localStorage.getItem(offlineDraftKey(group));
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.cams)) return false;
+    cams = parsed.cams;
+    groupCams[String(group)] = cams;
+    overrides = parsed.overrides || {{}};
+    draftMeta[String(group)] = {{ has_draft: true, saved_at: parsed.saved_at || "" }};
+    return true;
+  }} catch (_e) {{
+    return false;
+  }}
+}}
+
+function updateDraftUI() {{
+  const meta = draftMeta[String(ACTIVE_GROUP)] || {{ has_draft: false, saved_at: "" }};
+  const discardBtn = document.getElementById("btnDiscardDraft");
+  if (discardBtn) discardBtn.style.display = meta.has_draft ? "inline-block" : "none";
+  updateOvCountLabel();
+}}
+
+function updateHistoryUI() {{
+  const hist = ensureGroupHistory(ACTIVE_GROUP);
+  const canUndo = hist.index > 0;
+  const canRedo = hist.index >= 0 && hist.index < hist.stack.length - 1;
+  for (const id of ["btnUndo", "btnUndo3d"]) {{
+    const el = document.getElementById(id);
+    if (el) el.disabled = !canUndo;
+  }}
+  for (const id of ["btnRedo", "btnRedo3d"]) {{
+    const el = document.getElementById(id);
+    if (el) el.disabled = !canRedo;
+  }}
+  updateDraftUI();
+}}
+
+function restoreHistoryEntry(entry) {{
+  if (!entry) return;
+  cams = stripTransientRiskFromCams(entry.cams);
+  groupCams[String(ACTIVE_GROUP)] = cams;
+  overrides = cloneOverridesMap(entry.overrides);
+  const clampedIdx = cams.length ? Math.max(0, Math.min(cams.length - 1, entry.selectedIdx || 0)) : -1;
+  const nextMulti = new Set((entry.selectedIdxs || []).filter(i => i >= 0 && i < cams.length));
+  if (clampedIdx >= 0 && nextMulti.size === 0) nextMulti.add(clampedIdx);
+  selectedIdxs = nextMulti;
+  lastPivotIdx = clampedIdx >= 0 ? clampedIdx : 0;
+  updateActivationSegments();
+  refreshHeaderAndSummary();
+  selectCam(clampedIdx, false, nextMulti.size > 1);
+  if (cams[clampedIdx]) {{
+    const pts = getActivationPoints(cams[clampedIdx]);
+    selectedActivationPointIdx = Math.max(0, Math.min(pts.length - 1, entry.selectedActivationPointIdx || 0));
+    selectedAnchorIdx = entry.selectedAnchorIdx ?? -1;
+    updateActivationPointInspector(cams[clampedIdx]);
+    renderAnchorTable(cams[clampedIdx]);
+    scheduleGmtMeshRefresh(getCameraWorldPos(cams[clampedIdx]), `${{cams[clampedIdx].name}}_hist`);
+  }}
+  draw();
+  renderPeek();
+  updateHistoryUI();
+}}
+
+function undoStudio() {{
+  const hist = ensureGroupHistory(ACTIVE_GROUP);
+  if (hist.index <= 0) return;
+  hist.index--;
+  restoreHistoryEntry(hist.stack[hist.index]);
+}}
+
+function redoStudio() {{
+  const hist = ensureGroupHistory(ACTIVE_GROUP);
+  if (hist.index < 0 || hist.index >= hist.stack.length - 1) return;
+  hist.index++;
+  restoreHistoryEntry(hist.stack[hist.index]);
+}}
+
+async function saveStudioEdits() {{
+  if (!DATA.loaded) return;
+  const statusEl = document.getElementById("ovCount");
+  if (location.protocol === "file:") {{
+    try {{
+      const savedAt = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+      localStorage.setItem(offlineDraftKey(ACTIVE_GROUP), JSON.stringify({{
+        saved_at: savedAt,
+        cams: stripTransientRiskFromCams(cams),
+        overrides: cloneOverridesMap(overrides),
+      }}));
+      const hist = ensureGroupHistory(ACTIVE_GROUP);
+      hist.savedIndex = hist.index;
+      draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: true, saved_at: savedAt }};
+      updateHistoryUI();
+      statusEl.innerHTML = `<span style="color:#58a6ff;">Draft saved locally (browser storage) · ${{savedAt}}</span>`;
+    }} catch (err) {{
+      statusEl.innerHTML = `<span style="color:#f85149;">Draft save failed: ${{err}}</span>`;
+    }}
+    return;
+  }}
+  statusEl.textContent = "Saving studio draft...";
+  try {{
+    const r = await fetch("/api/save-draft", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ group: ACTIVE_GROUP, cameras: stripTransientRiskFromCams(cams), overrides }}),
+    }});
+    const res = await r.json();
+    if (!r.ok || !res.ok) {{
+      statusEl.innerHTML = `<span style="color:#f85149;">Draft save error: ${{res.error || r.status}}</span>`;
+      return;
+    }}
+    const hist = ensureGroupHistory(ACTIVE_GROUP);
+    hist.savedIndex = hist.index;
+    draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || res.saved_at || "" }};
+    if (res.group_counts) GROUP_COUNTS = res.group_counts;
+    refreshHeaderAndSummary();
+    updateHistoryUI();
+    statusEl.innerHTML = `<span style="color:#58a6ff;">Studio draft saved (without .CAM/.MAS): ${{res.draft_path}}</span>`;
+  }} catch (err) {{
+    statusEl.innerHTML = `<span style="color:#f85149;">Draft save error: ${{err}}</span>`;
+  }}
+}}
+
+async function discardStudioDraft() {{
+  if (!DATA.loaded) return;
+  const statusEl = document.getElementById("ovCount");
+  if (location.protocol === "file:") {{
+    try {{ localStorage.removeItem(offlineDraftKey(ACTIVE_GROUP)); }} catch (_e) {{}}
+    draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: false, saved_at: "" }};
+    statusEl.textContent = "Cleared offline draft (reload file to restore original HTML cameras).";
+    updateHistoryUI();
+    return;
+  }}
+  statusEl.textContent = "Discarding saved draft...";
+  try {{
+    const r = await fetch("/api/discard-draft", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ group: ACTIVE_GROUP }}),
+    }});
+    const res = await r.json();
+    if (!r.ok || !res.ok) {{
+      statusEl.innerHTML = `<span style="color:#f85149;">Discard error: ${{res.error || r.status}}</span>`;
+      return;
+    }}
+    cams = res.cams || [];
+    groupCams[String(ACTIVE_GROUP)] = cams;
+    overrides = res.overrides || {{}};
+    draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || "" }};
+    if (res.group_counts) GROUP_COUNTS = res.group_counts;
+    updateActivationSegments();
+    resetGroupHistory(ACTIVE_GROUP, true);
+    refreshHeaderAndSummary();
+    selectCam(cams.length ? 0 : -1, false);
+    statusEl.innerHTML = `<span style="color:#3fb950;">Discarded saved draft — reverted Group ${{ACTIVE_GROUP}} to on-disk .CAM</span>`;
+  }} catch (err) {{
+    statusEl.innerHTML = `<span style="color:#f85149;">Discard error: ${{err}}</span>`;
+  }}
+}}
 
 // ======================== CATMULL-ROM FLIGHTPATH INTERPOLATION ========================
 function interpolatePathJS(anchors, samplesPerSeg = 4, maxPoints = 32) {{
@@ -1149,8 +1484,11 @@ function fitLap() {{
 
 function focusCam(c) {{
   if (!c) return;
-  view.cx = 0.5 * (c.pos[0] + c.act[0]);
-  view.cz = 0.5 * (c.pos[2] + c.act[2]);
+  const effPos = getCameraWorldPos(c);
+  const pts = getActivationPoints(c);
+  const ap = (pts[selectedActivationPointIdx] || pts[0] || {{ act: c.act }}).act || effPos;
+  view.cx = 0.5 * (effPos[0] + ap[0]);
+  view.cz = 0.5 * (effPos[2] + ap[2]);
   view.scale = Math.max(view.scale, 1.8);
   draw();
 }}
@@ -1193,13 +1531,319 @@ function syncPrimaryActivationPoint(c) {{
   c.seg_e = first.seg_e ?? first.act_wp;
 }}
 
+const SWAP_NEAR_MARGIN_M = 2.0;
+let swapRiskPointCount = 0;
+let swapRiskCamCount = 0;
+let _trackLineCache = {{ ptsRef: null, offRef: null, lines: null }};
+
+function getAuditTrackLines() {{
+  const pts = DATA.track_wp_xyz;
+  if (!pts || !pts.length) return null;
+  const offs = DATA.track_wp_lr_off;
+  if (_trackLineCache.ptsRef === pts && _trackLineCache.offRef === offs && _trackLineCache.lines) {{
+    return _trackLineCache.lines;
+  }}
+  const n = pts.length;
+  const cx = new Float64Array(n), cy = new Float64Array(n), cz = new Float64Array(n);
+  const lx = new Float64Array(n), lz = new Float64Array(n);
+  const rx = new Float64Array(n), rz = new Float64Array(n);
+  const hasOffs = Array.isArray(offs) && offs.length === n;
+  for (let i = 0; i < n; i++) {{
+    const p = pts[i];
+    cx[i] = p[0]; cy[i] = p[1]; cz[i] = p[2];
+    if (hasOffs) {{
+      const o = offs[i];
+      lx[i] = p[0] + o[0]; lz[i] = p[2] + o[1];
+      rx[i] = p[0] + o[2]; rz[i] = p[2] + o[3];
+    }} else {{
+      const pPrev = pts[(i - 1 + n) % n];
+      const pNext = pts[(i + 1) % n];
+      const tx = pNext[0] - pPrev[0], tz = pNext[2] - pPrev[2];
+      const len = Math.hypot(tx, tz) || 1;
+      const nx = tz / len, nz = -tx / len;
+      lx[i] = p[0] + nx * 4.0; lz[i] = p[2] + nz * 4.0;
+      rx[i] = p[0] - nx * 4.0; rz[i] = p[2] - nz * 4.0;
+    }}
+  }}
+  const lines = [
+    {{ name: "left", x: lx, y: cy, z: lz }},
+    {{ name: "center", x: cx, y: cy, z: cz }},
+    {{ name: "right", x: rx, y: cy, z: rz }},
+  ];
+  _trackLineCache = {{ ptsRef: pts, offRef: offs, lines }};
+  return lines;
+}}
+
+function refreshSwapFilterBtn() {{
+  const btn = document.getElementById("btnFilterSwap");
+  if (!btn) return;
+  btn.textContent = swapRiskCamCount > 0 ? `Swap Risk (${{swapRiskCamCount}})` : "Swap Risk";
+  btn.classList.toggle("btn-swap-alert", swapRiskCamCount > 0);
+}}
+
+function updateSwapRisk() {{
+  for (const c of cams) {{
+    c.has_swap_risk = false;
+    for (const pt of getActivationPoints(c)) pt.swap_risk = null;
+  }}
+  swapRiskPointCount = 0;
+  swapRiskCamCount = 0;
+
+  const lines = getAuditTrackLines();
+  if (!lines || !DATA.track_s || !DATA.track_s.length) {{
+    refreshSwapFilterBtn();
+    return;
+  }}
+  const n = lines[0].x.length;
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m || 1;
+  const anchors = [];
+  const distinctCams = new Set();
+  for (const c of cams) {{
+    if (overrides[c.name]?.delete) continue;
+    const pts = getActivationPoints(c);
+    for (let pointIdx = 0; pointIdx < pts.length; pointIdx++) {{
+      const point = pts[pointIdx];
+      const wp = ((Math.round(point.act_wp) % n) + n) % n;
+      anchors.push({{
+        c, point, pointIdx, wp,
+        s: DATA.track_s[wp] || 0,
+        pos: point.act || wpPoint(wp),
+        rad: Number(point.rad) > 0 ? Number(point.rad) : 14.0,
+      }});
+      distinctCams.add(c.idx);
+    }}
+  }}
+  if (anchors.length < 2 || distinctCams.size < 2) {{
+    refreshSwapFilterBtn();
+    return;
+  }}
+  anchors.sort((a, b) => a.s - b.s || a.c.idx - b.c.idx || a.pointIdx - b.pointIdx);
+  const m = anchors.length;
+  const ax = new Float64Array(m), ay = new Float64Array(m), az = new Float64Array(m);
+  const arad = new Float64Array(m), acam = new Int32Array(m), awp = new Int32Array(m);
+  const aname = new Array(m);
+  const reasonsByIdx = Array.from({{ length: m }}, () => new Set());
+  const peersByIdx = Array.from({{ length: m }}, () => new Set());
+  const linesByIdx = Array.from({{ length: m }}, () => new Set());
+
+  for (let j = 0; j < m; j++) {{
+    const a = anchors[j];
+    ax[j] = a.pos[0]; ay[j] = a.pos[1]; az[j] = a.pos[2];
+    arad[j] = a.rad; acam[j] = a.c.idx; awp[j] = a.wp; aname[j] = a.c.name;
+  }}
+
+  function flagAnchor(idx, reason, lname, peerIdx = -1) {{
+    reasonsByIdx[idx].add(reason);
+    linesByIdx[idx].add(lname);
+    if (peerIdx >= 0 && acam[peerIdx] !== acam[idx]) {{
+      peersByIdx[idx].add(aname[peerIdx]);
+    }}
+  }}
+
+  const winner = new Int32Array(n);
+  const winnerCam = new Int32Array(n);
+  const bestScores = new Float64Array(n);
+  const winCounts = new Int32Array(m);
+
+  for (const line of lines) {{
+    const tx = line.x, ty = line.y, tz = line.z;
+    winCounts.fill(0);
+    let prevW = 0;
+    for (let w = 0; w < n; w++) {{
+      const px = tx[w], py = ty[w], pz = tz[w];
+      let bestJ = prevW;
+      let bestS = Math.hypot(px - ax[prevW], py - ay[prevW], pz - az[prevW]) - arad[prevW];
+      for (let j = 0; j < m; j++) {{
+        if (j === prevW) continue;
+        const maxD = bestS + arad[j];
+        const dx = px - ax[j];
+        if (dx > maxD || dx < -maxD) continue;
+        const dz = pz - az[j];
+        if (dz > maxD || dz < -maxD) continue;
+        const sc = Math.hypot(dx, py - ay[j], dz) - arad[j];
+        if (sc < bestS) {{ bestS = sc; bestJ = j; }}
+      }}
+      winner[w] = bestJ;
+      winnerCam[w] = acam[bestJ];
+      bestScores[w] = bestS;
+      winCounts[bestJ]++;
+      prevW = bestJ;
+    }}
+
+    // 1. Shadowed / skipped
+    for (let j = 0; j < m; j++) {{
+      if (winCounts[j] === 0) {{
+        const wWin = winner[awp[j]];
+        if (acam[wWin] !== acam[j]) flagAnchor(j, "shadowed", line.name, wWin);
+      }}
+    }}
+
+    // 2. Exact cyclic multi-swap / out-of-order reversal
+    const runs = [];
+    for (let w = 0; w < n; w++) {{
+      const aWin = winner[w];
+      const cWin = acam[aWin];
+      if (!runs.length || runs[runs.length - 1].camIdx !== cWin) {{
+        runs.push({{ camIdx: cWin, startWp: w, endWp: w, firstAnchor: aWin, lastAnchor: aWin, anchors: new Set([aWin]) }});
+      }} else {{
+        const last = runs[runs.length - 1];
+        last.endWp = w;
+        last.lastAnchor = aWin;
+        last.anchors.add(aWin);
+      }}
+    }}
+    if (runs.length >= 2 && runs[0].camIdx === runs[runs.length - 1].camIdx) {{
+      const first = runs[0], last = runs.pop();
+      for (const aWin of last.anchors) first.anchors.add(aWin);
+      first.startWp = last.startWp;
+      first.firstAnchor = last.firstAnchor;
+    }}
+    if (runs.length >= 3) {{
+      if (m === 2) {{
+        flagAnchor(0, "swap", line.name, 1);
+        flagAnchor(1, "swap", line.name, 0);
+      }} else if (m >= 3) {{
+        const nRuns = runs.length;
+        for (let t = 0; t < nRuns; t++) {{
+          const u = runs[t].lastAnchor;
+          const v = runs[(t + 1) % nRuns].firstAnchor;
+          if (acam[u] !== acam[v] && ((v - u + m) % m) > m * 0.5) {{
+            flagAnchor(u, "swap", line.name, v);
+            flagAnchor(v, "swap", line.name, u);
+          }}
+        }}
+        const runsForAnchor = Array.from({{ length: m }}, () => []);
+        for (let t = 0; t < nRuns; t++) {{
+          for (const aWin of runs[t].anchors) runsForAnchor[aWin].push(t);
+        }}
+        for (let j = 0; j < m; j++) {{
+          const rIdxs = runsForAnchor[j];
+          if (rIdxs.length < 2) continue;
+          const sHome = DATA.track_s[awp[j]] || 0;
+          let bestT = rIdxs[0], bestDist = Infinity;
+          for (const t of rIdxs) {{
+            const s1 = DATA.track_s[runs[t].startWp] || 0;
+            const s2 = DATA.track_s[runs[t].endWp] || 0;
+            const d1 = Math.min(Math.abs(s1 - sHome), totalLen - Math.abs(s1 - sHome));
+            const d2 = Math.min(Math.abs(s2 - sHome), totalLen - Math.abs(s2 - sHome));
+            const dm = Math.min(d1, d2);
+            if (dm < bestDist) {{ bestDist = dm; bestT = t; }}
+          }}
+          for (const t of rIdxs) {{
+            if (t === bestT) continue;
+            const prevA = runs[(t - 1 + nRuns) % nRuns].lastAnchor;
+            const nextA = runs[(t + 1) % nRuns].firstAnchor;
+            flagAnchor(j, "swap", line.name, prevA);
+            flagAnchor(j, "swap", line.name, nextA);
+            flagAnchor(prevA, "swap", line.name, j);
+            flagAnchor(nextA, "swap", line.name, j);
+          }}
+        }}
+      }}
+    }}
+
+    // 3. Near-swap within SWAP_NEAR_MARGIN_M
+    const nearLists = Array.from({{ length: m }}, () => []);
+    for (let w = 0; w < n; w++) {{
+      const px = tx[w], py = ty[w], pz = tz[w];
+      const thresh = bestScores[w] + SWAP_NEAR_MARGIN_M;
+      for (let j = 0; j < m; j++) {{
+        const maxD = thresh + arad[j];
+        const dx = px - ax[j];
+        if (dx > maxD || dx < -maxD) continue;
+        const dz = pz - az[j];
+        if (dz > maxD || dz < -maxD) continue;
+        const sc = Math.hypot(dx, py - ay[j], dz) - arad[j];
+        if (sc <= thresh) nearLists[j].push(w);
+      }}
+    }}
+    function gapAllSameCam(startExcl, endExcl, camId) {{
+      for (let k = startExcl; k < endExcl; k++) {{
+        if (winnerCam[k] !== camId) return false;
+      }}
+      return true;
+    }}
+    for (let j = 0; j < m; j++) {{
+      const nw = nearLists[j];
+      if (!nw.length || nw.length === n) continue;
+      const aCam = acam[j];
+      const intervals = [[nw[0]]];
+      for (let idx = 1; idx < nw.length; idx++) {{
+        const w = nw[idx];
+        const lastIv = intervals[intervals.length - 1];
+        const wPrev = lastIv[lastIv.length - 1];
+        if (w === wPrev + 1 || gapAllSameCam(wPrev + 1, w, aCam)) {{
+          lastIv.push(w);
+        }} else {{
+          intervals.push([w]);
+        }}
+      }}
+      if (intervals.length >= 2) {{
+        const firstW = intervals[0][0];
+        const lastIv = intervals[intervals.length - 1];
+        const lastW = lastIv[lastIv.length - 1];
+        if (gapAllSameCam(lastW + 1, n, aCam) && gapAllSameCam(0, firstW, aCam)) {{
+          intervals[0] = lastIv.concat(intervals[0]);
+          intervals.pop();
+        }}
+      }}
+      if (intervals.length >= 2) {{
+        const wHome = awp[j];
+        const sHome = DATA.track_s[wHome] || 0;
+        let homeIv = 0, bestIvDist = Infinity;
+        for (let ivI = 0; ivI < intervals.length; ivI++) {{
+          const iv = intervals[ivI];
+          let foundHome = false, minD = Infinity;
+          for (const w of iv) {{
+            if (w === wHome) {{ foundHome = true; break; }}
+            const sw = DATA.track_s[w] || 0;
+            const d = Math.min(Math.abs(sw - sHome), totalLen - Math.abs(sw - sHome));
+            if (d < minD) minD = d;
+          }}
+          if (foundHome) {{ homeIv = ivI; break; }}
+          if (minD < bestIvDist) {{ bestIvDist = minD; homeIv = ivI; }}
+        }}
+        for (let ivI = 0; ivI < intervals.length; ivI++) {{
+          if (ivI === homeIv) continue;
+          flagAnchor(j, "near-swap", line.name);
+          for (const w of intervals[ivI]) {{
+            const bIdx = winner[w];
+            if (acam[bIdx] !== aCam) {{
+              flagAnchor(j, "near-swap", line.name, bIdx);
+              flagAnchor(bIdx, "near-swap", line.name, j);
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+
+  const flaggedCams = new Set();
+  for (let j = 0; j < m; j++) {{
+    if (!reasonsByIdx[j].size) continue;
+    anchors[j].point.swap_risk = {{
+      reasons: Array.from(reasonsByIdx[j]).sort(),
+      peers: Array.from(peersByIdx[j]).sort(),
+      lines: Array.from(linesByIdx[j]).sort(),
+    }};
+    anchors[j].c.has_swap_risk = true;
+    swapRiskPointCount++;
+    flaggedCams.add(anchors[j].c.idx);
+  }}
+  swapRiskCamCount = flaggedCams.size;
+  refreshSwapFilterBtn();
+}}
+
 function updateActivationSegments() {{
   if (!DATA.track_s || !DATA.track_s.length) return;
   const totalLen = DATA.track_len_exact_m || DATA.track_len_m;
   const anchors = cams.flatMap(c => getActivationPoints(c).map((point, pointIdx) => ({{
     c, point, pointIdx, s: DATA.track_s[Math.round(point.act_wp) % N_WP]
   }}))).sort((a, b) => a.s - b.s || a.c.idx - b.c.idx || a.pointIdx - b.pointIdx);
-  if (!anchors.length) return;
+  if (!anchors.length) {{
+    updateSwapRisk();
+    return;
+  }}
   if (anchors.length === 1) {{
     anchors[0].point.seg_s = 0;
     anchors[0].point.seg_e = N_WP - 1;
@@ -1228,6 +1872,7 @@ function updateActivationSegments() {{
     c.vis_m = first.span_m ?? c.vis_m;
     c.km = Number((DATA.track_s[Math.round(first.act_wp) % N_WP] / 1000).toFixed(3));
   }}
+  updateSwapRisk();
 }}
 
 function nearestWpAtS(targetS) {{
@@ -1257,6 +1902,39 @@ function updateActivationPointInspector(c) {{
   const point = points[selectedActivationPointIdx];
   document.getElementById("ovActWp").value = point.act_wp;
   document.getElementById("ovActRadius").value = Number(point.rad).toFixed(2);
+  const warnEl = document.getElementById("ovSwapWarn");
+  if (!warnEl) return;
+  const isDel = Boolean(overrides[c.name]?.delete);
+  if (isDel) {{
+    warnEl.style.display = "none";
+    warnEl.textContent = "";
+    return;
+  }}
+  const risk = point.swap_risk;
+  const otherRiskPts = [];
+  for (let i = 0; i < points.length; i++) {{
+    if (i !== selectedActivationPointIdx && points[i].swap_risk) otherRiskPts.push(i + 1);
+  }}
+  if (!risk && !otherRiskPts.length) {{
+    warnEl.style.display = "none";
+    warnEl.textContent = "";
+    return;
+  }}
+  const parts = [];
+  if (risk) {{
+    const reasonText = risk.reasons.map(r => r === "near-swap" ? "near-swap (<=2m)" : r).join(", ");
+    const peerText = risk.peers.length ? ` · Peers: ${{risk.peers.join(", ")}}` : "";
+    const lineText = risk.lines.length ? ` · Lines: ${{risk.lines.join("/")}}` : "";
+    parts.push(`<b>Swap risk (Point ${{selectedActivationPointIdx + 1}}):</b> ${{reasonText}}${{peerText}}${{lineText}}`);
+  }}
+  if (otherRiskPts.length) {{
+    parts.push(`Other flagged point(s) on this camera: ${{otherRiskPts.map(n => "Point " + n).join(", ")}}`);
+  }}
+  parts.push(`<div style="margin-top:6px;"><button class="btn" id="btnResolveSwap" style="border-color:#f85149;color:#ff7b72;">Auto-Resolve Swap Risk</button></div>`);
+  warnEl.innerHTML = parts.join("<br>");
+  warnEl.style.display = "block";
+  const rBtn = document.getElementById("btnResolveSwap");
+  if (rBtn) rBtn.addEventListener("click", () => autoResolveSelectedSwaps([c.name]));
 }}
 
 function moveActivationPoint(point, wx, wz) {{
@@ -1291,8 +1969,9 @@ function drawCompass(w) {{
   ctx.restore();
 }}
 
-function draw() {{
+function draw(now = performance.now()) {{
   const w = canvas.width, h = canvas.height;
+  const pulse = 0.5 - 0.5 * Math.cos(((now || performance.now()) / 500) * Math.PI);
   ctx.fillStyle = "#0b0e12";
   ctx.fillRect(0, 0, w, h);
   if (!DATA.track_xyz || !DATA.track_xyz.length) {{
@@ -1360,7 +2039,8 @@ function draw() {{
 
   const showAct = document.getElementById("chkAct").checked;
   for (const c of (activeGroupVisible ? cams : [])) {{
-    const [cx, cz] = w2s(c.pos[0], c.pos[2]);
+    const effPos = getCameraWorldPos(c);
+    const [cx, cz] = w2s(effPos[0], effPos[2]);
     const points = getActivationPoints(c);
     const isSel = c.idx === selectedIdx;
     const isMulti = selectedIdxs.has(c.idx);
@@ -1401,18 +2081,41 @@ function draw() {{
       }}
     }}
 
-    if (showAct && (view.scale > 0.25 || isSel || isMulti)) {{
+    const hasRiskPoint = !isDel && points.some(pt => Boolean(pt.swap_risk));
+    if (showAct && (view.scale > 0.25 || isSel || isMulti || hasRiskPoint)) {{
       for (let pointIdx = 0; pointIdx < points.length; pointIdx++) {{
         const point = points[pointIdx];
+        const isRisk = !isDel && Boolean(point.swap_risk);
+        if (!isRisk && !(view.scale > 0.25 || isSel || isMulti)) continue;
         const [ax, az] = w2s(point.act[0], point.act[2]);
         const isPointSelected = isSel && pointIdx === selectedActivationPointIdx;
-        ctx.strokeStyle = isPointSelected ? "#58a6ff" : (isMulti ? "rgba(210,153,34,0.7)" : "rgba(88,166,255,0.28)");
-        ctx.lineWidth = isPointSelected || isMulti ? 2 : 1;
-        ctx.beginPath(); ctx.arc(ax, az, Math.max(2, point.rad * view.scale), 0, Math.PI*2); ctx.stroke();
-        ctx.fillStyle = isPointSelected ? "#ffffff" : (isMulti ? "#d29922" : "rgba(139,148,158,0.7)");
-        ctx.beginPath(); ctx.arc(ax, az, isPointSelected ? 4.5 : 3, 0, Math.PI*2); ctx.fill();
-        ctx.strokeStyle = isPointSelected ? "rgba(255,255,255,0.8)" : "rgba(139,148,158,0.22)";
-        ctx.beginPath(); ctx.moveTo(cx, cz); ctx.lineTo(ax, az); ctx.stroke();
+        const rRing = Math.max(2, point.rad * view.scale);
+        if (isRisk) {{
+          ctx.fillStyle = `rgba(248, 81, 73, ${{(0.08 + 0.24 * pulse).toFixed(3)}})`;
+          ctx.beginPath(); ctx.arc(ax, az, Math.max(rRing, 5) + 3 + pulse * 6, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = `rgba(255, 59, 48, ${{(0.35 + 0.65 * pulse).toFixed(3)}})`;
+          ctx.lineWidth = isPointSelected ? (2.2 + 1.0 * pulse) : (1.5 + 1.2 * pulse);
+          ctx.beginPath(); ctx.arc(ax, az, rRing, 0, Math.PI * 2); ctx.stroke();
+          const dotR = (isPointSelected ? 4.8 : 3.4) + pulse * 1.6;
+          ctx.fillStyle = `rgba(255, 59, 48, ${{(0.45 + 0.55 * pulse).toFixed(3)}})`;
+          ctx.beginPath(); ctx.arc(ax, az, dotR, 0, Math.PI * 2); ctx.fill();
+          if (isPointSelected) {{
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }}
+        }} else {{
+          ctx.strokeStyle = isPointSelected ? "#58a6ff" : (isMulti ? "rgba(210,153,34,0.7)" : "rgba(88,166,255,0.28)");
+          ctx.lineWidth = isPointSelected || isMulti ? 2 : 1;
+          ctx.beginPath(); ctx.arc(ax, az, rRing, 0, Math.PI * 2); ctx.stroke();
+          ctx.fillStyle = isPointSelected ? "#ffffff" : (isMulti ? "#d29922" : "rgba(139,148,158,0.7)");
+          ctx.beginPath(); ctx.arc(ax, az, isPointSelected ? 4.5 : 3, 0, Math.PI * 2); ctx.fill();
+        }}
+        if (view.scale > 0.25 || isSel || isMulti) {{
+          ctx.strokeStyle = isRisk ? "rgba(248,81,73,0.45)" : (isPointSelected ? "rgba(255,255,255,0.8)" : "rgba(139,148,158,0.22)");
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(cx, cz); ctx.lineTo(ax, az); ctx.stroke();
+        }}
       }}
     }}
 
@@ -1434,8 +2137,8 @@ function draw() {{
   drawCompass(w);
 }}
 
-// Map Pan, Zoom, Click-to-Select & Flightpath Drawing
-let draggingMap = false, dragAnchorIdx = -1, dragActivation = null, dragX = 0, dragY = 0, movedMap = false;
+// Map Pan, Zoom, Click-to-Select, Camera/Activation Dragging & Flightpath Drawing
+let draggingMap = false, dragAnchorIdx = -1, dragActivation = null, dragCamera = null, dragX = 0, dragY = 0, movedMap = false;
 
 async function loadGroupOverlay(group, force = false) {{
   const key = String(group);
@@ -1491,9 +2194,16 @@ function updateMovRateLabel() {{
   if (lbl) lbl.textContent = isChase ? "MovementRate (× car speed)" : "MovementRate (m/s)";
 }}
 
-function syncCamFlightpath(c) {{
+function syncCamFlightpath(c, historyLabel = null) {{
   if (!c.anchors || c.anchors.length < 2) {{
     c.ctrl_pts = [];
+    queueOverride(c);
+    if (historyLabel) commitHistory(historyLabel);
+    updateSelectedMetrics(c);
+    renderAnchorTable(c);
+    renderList();
+    draw();
+    renderPeek();
     return;
   }}
   const hadPath = Boolean(c.ctrl_pts && c.ctrl_pts.length >= 2);
@@ -1512,6 +2222,8 @@ function syncCamFlightpath(c) {{
     document.getElementById("ovDz").value = 0;
   }}
   queueOverride(c);
+  if (historyLabel) commitHistory(historyLabel);
+  updateSelectedMetrics(c);
   renderAnchorTable(c);
   renderList();
   draw();
@@ -1529,7 +2241,7 @@ canvas.addEventListener("contextmenu", e => {{
       e.preventDefault();
       c.anchors.splice(i, 1);
       selectedAnchorIdx = Math.min(selectedAnchorIdx, c.anchors.length - 1);
-      syncCamFlightpath(c);
+      syncCamFlightpath(c, "Delete flightpath point");
       return;
     }}
   }}
@@ -1542,26 +2254,56 @@ canvas.addEventListener("mousedown", e => {{
   const c = cams[selectedIdx];
   dragAnchorIdx = -1;
   dragActivation = null;
+  dragCamera = null;
   if (!drawMode && !addCameraMode && c) {{
+    const effPos = getCameraWorldPos(c);
+    const [camSx, camSz] = w2s(effPos[0], effPos[2]);
+    const camDist = Math.hypot(camSx - sx, camSz - sy);
+    let bestAct = null;
+    let bestActDist = Infinity;
     const points = getActivationPoints(c);
     for (let i = 0; i < points.length; i++) {{
       const point = points[i];
       const [px, pz] = w2s(point.act[0], point.act[2]);
       const distance = Math.hypot(px - sx, pz - sy);
       const radiusPx = point.rad * view.scale;
-      if (distance < 9) {{
-        selectedActivationPointIdx = i;
-        dragActivation = {{ index: i, mode: "position" }};
-      }} else if (distance > 10 && Math.abs(distance - radiusPx) < 9) {{
-        selectedActivationPointIdx = i;
-        dragActivation = {{ index: i, mode: "radius" }};
+      if (distance < 9 && distance < bestActDist) {{
+        bestActDist = distance;
+        bestAct = {{ index: i, mode: "position" }};
+      }} else if (distance > 10 && Math.abs(distance - radiusPx) < 9 && Math.abs(distance - radiusPx) < bestActDist) {{
+        bestActDist = Math.abs(distance - radiusPx);
+        bestAct = {{ index: i, mode: "radius" }};
       }}
-      if (dragActivation) {{
-        updateActivationPointInspector(c);
-        draw();
-        renderPeek();
-        return;
+    }}
+    if (camDist < 9 && (!bestAct || camDist <= bestActDist)) {{
+      const effStart = getCameraWorldPos(c);
+      const hasKnownGround = typeof c._live_ground_y === "number";
+      const startGroundY = hasKnownGround ? c._live_ground_y : (c.pos[1] - (c.dy_g ?? 0));
+      const dragObj = {{
+        heightAboveGround: effStart[1] - startGroundY,
+        moved: false,
+        groundBusy: false,
+        pendingXZ: null,
+      }};
+      dragCamera = dragObj;
+      if (!hasKnownGround) {{
+        fetchGroundY(effStart[0], effStart[2], effStart[1] - (c.dy_g ?? 2.0)).then(gy => {{
+          c._live_ground_y = gy;
+          if (dragCamera === dragObj && !dragObj.moved) {{
+            dragObj.heightAboveGround = effStart[1] - gy;
+          }}
+        }});
       }}
+      return;
+    }}
+    if (bestAct) {{
+      selectedActivationPointIdx = bestAct.index;
+      dragActivation = bestAct;
+      updateActivationPointInspector(c);
+      updateSelectedMetrics(c);
+      draw();
+      renderPeek();
+      return;
     }}
   }}
   if (drawMode && c && c.anchors?.length) {{
@@ -1588,7 +2330,7 @@ canvas.addEventListener("mousedown", e => {{
         c.anchors.splice(i + 1, 0, mid);
         dragAnchorIdx = i + 1;
         selectedAnchorIdx = i + 1;
-        syncCamFlightpath(c);
+        syncCamFlightpath(c, "Insert flightpath point");
         return;
       }}
     }}
@@ -1596,11 +2338,84 @@ canvas.addEventListener("mousedown", e => {{
   draggingMap = true; dragX = e.clientX; dragY = e.clientY; movedMap = false;
 }});
 
+async function applyLiveCameraGround(c, wx, wz, dragObj) {{
+  dragObj.pendingXZ = [wx, wz];
+  if (dragObj.groundBusy) return;
+  dragObj.groundBusy = true;
+  try {{
+    while (dragObj.pendingXZ && dragCamera === dragObj) {{
+      const [gx, gz] = dragObj.pendingXZ;
+      dragObj.pendingXZ = null;
+      const curEff = getCameraWorldPos(c);
+      const gy = await fetchGroundY(gx, gz, curEff[1] - dragObj.heightAboveGround);
+      if (dragCamera !== dragObj) break;
+      c._live_ground_y = gy;
+      const targetY = Number((gy + dragObj.heightAboveGround).toFixed(3));
+      const latestEff = getCameraWorldPos(c);
+      const yDelta = targetY - latestEff[1];
+      if (Math.abs(yDelta) > 1e-4) {{
+        if (c.anchors && c.anchors.length >= 2) {{
+          for (const a of c.anchors) a[1] = Number((a[1] + yDelta).toFixed(3));
+          c.ctrl_pts = interpolatePathJS(c.anchors, 4, 32);
+          if (c.ctrl_pts.length >= 2) c.pos = [...c.ctrl_pts[0]];
+        }} else {{
+          document.getElementById("ovDy").value = (targetY - c.pos[1]).toFixed(2);
+        }}
+        if (document.getElementById("ovType").value === "StaticCam" || document.getElementById("chkFreeLook").checked) {{
+          c.aim = [c.aim[0], Number((c.aim[1] + yDelta).toFixed(3)), c.aim[2]];
+        }}
+        queueOverride(c);
+        updateSelectedMetrics(c);
+        renderPeek();
+        draw();
+      }}
+    }}
+  }} finally {{
+    dragObj.groundBusy = false;
+  }}
+}}
+
 window.addEventListener("mouseup", async e => {{
+  if (dragCamera) {{
+    const c = cams[selectedIdx];
+    const dragObj = dragCamera;
+    const wasMoved = dragObj.moved;
+    const hGround = dragObj.heightAboveGround;
+    dragCamera = null;
+    draggingMap = false;
+    if (c && wasMoved) {{
+      const effPos = getCameraWorldPos(c);
+      const gy = await fetchGroundY(effPos[0], effPos[2], effPos[1] - hGround);
+      c._live_ground_y = gy;
+      const targetY = Number((gy + hGround).toFixed(3));
+      const yDelta = targetY - effPos[1];
+      if (c.anchors && c.anchors.length >= 2) {{
+        for (const a of c.anchors) a[1] = Number((a[1] + yDelta).toFixed(3));
+        c.ctrl_pts = interpolatePathJS(c.anchors, 4, 32);
+        if (c.ctrl_pts.length >= 2) c.pos = [...c.ctrl_pts[0]];
+      }} else {{
+        document.getElementById("ovDy").value = (targetY - c.pos[1]).toFixed(2);
+      }}
+      if (document.getElementById("ovType").value === "StaticCam" || document.getElementById("chkFreeLook").checked) {{
+        c.aim = [c.aim[0], Number((c.aim[1] + yDelta).toFixed(3)), c.aim[2]];
+      }}
+      queueOverride(c);
+      commitHistory("Move camera");
+      updateSelectedMetrics(c);
+      renderAnchorTable(c);
+      renderList();
+      draw();
+      renderPeek();
+      scheduleGmtMeshRefresh(getCameraWorldPos(c), `${{c.name}}_drag`);
+    }}
+    return;
+  }}
   if (dragActivation) {{
     const c = cams[selectedIdx];
     if (c) {{
       queueOverride(c);
+      commitHistory(dragActivation.mode === "position" ? "Move activation point" : "Resize activation radius");
+      updateSelectedMetrics(c);
       renderList();
       document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
     }}
@@ -1615,7 +2430,7 @@ window.addEventListener("mouseup", async e => {{
     const gy = await fetchGroundY(pt[0], pt[2], pt[1] - hOff);
     pt[1] = Number((gy + hOff).toFixed(3));
     dragAnchorIdx = -1;
-    syncCamFlightpath(c);
+    syncCamFlightpath(c, "Move flightpath point");
     return;
   }}
   if (addCameraMode && draggingMap && !movedMap) {{
@@ -1632,17 +2447,18 @@ window.addEventListener("mouseup", async e => {{
     const [wx, wz] = s2w(sx, sy);
     if (drawMode && cams[selectedIdx]) {{
       const c = cams[selectedIdx];
-      const refY = c.anchors?.length ? c.anchors[c.anchors.length - 1][1] : c.pos[1];
+      const refY = c.anchors?.length ? c.anchors[c.anchors.length - 1][1] : getCameraWorldPos(c)[1];
       const hOff = parseFloat(document.getElementById("fpHeightOff").value) || 2.0;
       const gy = await fetchGroundY(wx, wz, refY - hOff);
       c.anchors = c.anchors || [];
       c.anchors.push([Number(wx.toFixed(2)), Number((gy + hOff).toFixed(2)), Number(wz.toFixed(2))]);
       selectedAnchorIdx = c.anchors.length - 1;
-      syncCamFlightpath(c);
+      syncCamFlightpath(c, "Add flightpath point");
     }} else {{
       let best = -1, bestD = 1e9;
       for (const c of cams) {{
-        const d = Math.hypot(c.pos[0] - wx, c.pos[2] - wz);
+        const eff = getCameraWorldPos(c);
+        const d = Math.hypot(eff[0] - wx, eff[2] - wz);
         if (d < bestD) {{ bestD = d; best = c.idx; }}
       }}
       if (best >= 0 && bestD * view.scale < 25) handleCamClick(best, e, false);
@@ -1652,6 +2468,38 @@ window.addEventListener("mouseup", async e => {{
 }});
 
 window.addEventListener("mousemove", e => {{
+  if (dragCamera && cams[selectedIdx]) {{
+    const rect = canvas.getBoundingClientRect();
+    const [wx, wz] = s2w(e.clientX - rect.left, e.clientY - rect.top);
+    const c = cams[selectedIdx];
+    const prevEff = getCameraWorldPos(c);
+    const dxDelta = wx - prevEff[0];
+    const dzDelta = wz - prevEff[2];
+    if (Math.hypot(dxDelta, dzDelta) > 1e-3) dragCamera.moved = true;
+    if (c.anchors && c.anchors.length >= 2) {{
+      for (const a of c.anchors) {{
+        a[0] = Number((a[0] + dxDelta).toFixed(3));
+        a[2] = Number((a[2] + dzDelta).toFixed(3));
+      }}
+      c.ctrl_pts = interpolatePathJS(c.anchors, 4, 32);
+      if (c.ctrl_pts.length >= 2) c.pos = [...c.ctrl_pts[0]];
+      document.getElementById("ovDx").value = 0;
+      document.getElementById("ovDz").value = 0;
+    }} else {{
+      document.getElementById("ovDx").value = (wx - c.pos[0]).toFixed(2);
+      document.getElementById("ovDz").value = (wz - c.pos[2]).toFixed(2);
+    }}
+    if (document.getElementById("ovType").value === "StaticCam" || document.getElementById("chkFreeLook").checked) {{
+      c.aim = [Number((c.aim[0] + dxDelta).toFixed(3)), c.aim[1], Number((c.aim[2] + dzDelta).toFixed(3))];
+    }}
+    queueOverride(c);
+    updateSelectedMetrics(c);
+    draw();
+    renderPeek();
+    applyLiveCameraGround(c, wx, wz, dragCamera);
+    scheduleGmtMeshRefresh(getCameraWorldPos(c), `${{c.name}}_drag`);
+    return;
+  }}
   if (dragActivation && cams[selectedIdx]) {{
     const rect = canvas.getBoundingClientRect();
     const [wx, wz] = s2w(e.clientX - rect.left, e.clientY - rect.top);
@@ -1659,15 +2507,18 @@ window.addEventListener("mousemove", e => {{
     const point = getActivationPoints(c)[dragActivation.index];
     if (dragActivation.mode === "position") {{
       moveActivationPoint(point, wx, wz);
+      updateActivationSegments();
       syncPrimaryActivationPoint(c);
       updateActivationPointInspector(c);
       queueOverride(c);
     }} else {{
       point.rad = Math.max(0.1, Number((Math.hypot(wx - point.act[0], wz - point.act[2])).toFixed(2)));
       syncPrimaryActivationPoint(c);
+      updateSwapRisk();
       updateActivationPointInspector(c);
       queueOverride(c);
     }}
+    updateSelectedMetrics(c);
     draw();
     renderPeek();
     return;
@@ -1815,7 +2666,40 @@ function samplePathAt(pts, tNorm) {{
   ];
 }}
 
-function buildRoadAndCarMesh(c, carWp) {{
+function drawRing3D(out, ap, rad, col, thickness = 0.30, yOff = 0.15) {{
+  const r1 = Math.max(0.6, rad);
+  const r0 = Math.max(0.3, r1 - thickness);
+  for (let a = 0; a < 16; a++) {{
+    const t0 = (a / 16) * Math.PI * 2, t1 = ((a + 1) / 16) * Math.PI * 2;
+    pushQuad(
+      out,
+      [ap[0] + Math.cos(t0) * r0, ap[1] + yOff, ap[2] + Math.sin(t0) * r0],
+      [ap[0] + Math.cos(t0) * r1, ap[1] + yOff, ap[2] + Math.sin(t0) * r1],
+      [ap[0] + Math.cos(t1) * r1, ap[1] + yOff, ap[2] + Math.sin(t1) * r1],
+      [ap[0] + Math.cos(t1) * r0, ap[1] + yOff, ap[2] + Math.sin(t1) * r0],
+      col
+    );
+  }}
+}}
+
+function hasNearby3dSwapRisk(c) {{
+  if (!c || swapRiskPointCount <= 0 || !DATA.loaded) return false;
+  const eyeW = getCameraWorldPos(c);
+  const pts = getActivationPoints(c);
+  if (!overrides[c.name]?.delete && pts.some(pt => Boolean(pt.swap_risk))) return true;
+  for (const peer of cams) {{
+    if (peer.idx === c.idx || overrides[peer.name]?.delete) continue;
+    if (!peer.has_swap_risk) continue;
+    const pPos = getCameraWorldPos(peer);
+    if (Math.hypot(pPos[0] - eyeW[0], pPos[1] - eyeW[1], pPos[2] - eyeW[2]) <= 350.0) return true;
+    for (const ppt of getActivationPoints(peer)) {{
+      if (ppt.swap_risk && Math.hypot(ppt.act[0] - eyeW[0], ppt.act[1] - eyeW[1], ppt.act[2] - eyeW[2]) <= 350.0) return true;
+    }}
+  }}
+  return false;
+}}
+
+function buildRoadAndCarMesh(c, carWp, eyeW = null, pulse = 0.0) {{
   const out = [];
   if (!DATA.track_xyz || !DATA.track_xyz.length) return new Float32Array(0);
   const wstep = DATA.wp_step_m || 5.0;
@@ -1858,18 +2742,45 @@ function buildRoadAndCarMesh(c, carWp) {{
   pushQuad(out, c100, c110, c111, c101, [0.98, 0.85, 0.35]);
   pushQuad(out, c010, c000, c001, c011, [0.55, 0.08, 0.08]);
 
-  const ap = activationPoint.act;
-  for (let a = 0; a < 16; a++) {{
-    const t0 = (a/16)*Math.PI*2, t1 = ((a+1)/16)*Math.PI*2;
-    const r0 = Math.max(0.5, activationPoint.rad - 0.3), r1 = Math.max(0.8, activationPoint.rad);
-    pushQuad(
-      out,
-      [ap[0]+Math.cos(t0)*r0, ap[1]+0.15, ap[2]+Math.sin(t0)*r0],
-      [ap[0]+Math.cos(t0)*r1, ap[1]+0.15, ap[2]+Math.sin(t0)*r1],
-      [ap[0]+Math.cos(t1)*r1, ap[1]+0.15, ap[2]+Math.sin(t1)*r1],
-      [ap[0]+Math.cos(t1)*r0, ap[1]+0.15, ap[2]+Math.sin(t1)*r0],
-      [0.95, 0.82, 0.15]
-    );
+  const isDel = Boolean(overrides[c.name]?.delete);
+  const selPts = getActivationPoints(c);
+  for (let pi = 0; pi < selPts.length; pi++) {{
+    const apt = selPts[pi];
+    const isRisk = !isDel && Boolean(apt.swap_risk);
+    const isSelPt = pi === selectedActivationPointIdx;
+    const col = isRisk
+      ? [0.65 + 0.35 * pulse, 0.12 + 0.10 * pulse, 0.12 + 0.08 * pulse]
+      : (isSelPt ? [0.95, 0.82, 0.15] : [0.82, 0.58, 0.18]);
+    drawRing3D(out, apt.act, apt.rad, col, isSelPt ? 0.35 : 0.22, 0.15);
+    pushBox(out, [apt.act[0], apt.act[1] + 0.45, apt.act[2]], isRisk ? (0.28 + 0.14 * pulse) : (isSelPt ? 0.28 : 0.20), col);
+  }}
+
+  // Nearby non-deleted peer cameras and their activation rings in 3D
+  const refEye = eyeW || getCameraWorldPos(c);
+  const nearbyPeers = [];
+  for (const peer of cams) {{
+    if (peer.idx === c.idx || overrides[peer.name]?.delete) continue;
+    const pPos = getCameraWorldPos(peer);
+    const dist = Math.hypot(pPos[0] - refEye[0], pPos[1] - refEye[1], pPos[2] - refEye[2]);
+    if (dist <= 350.0) nearbyPeers.push({{ peer, pPos, dist }});
+  }}
+  nearbyPeers.sort((a, b) => a.dist - b.dist);
+  const peerLimit = Math.min(24, nearbyPeers.length);
+  for (let k = 0; k < peerLimit; k++) {{
+    const {{ peer, pPos }} = nearbyPeers[k];
+    const camCol = peer.type === "StaticCam"
+      ? [0.64, 0.44, 0.97]
+      : (peer.tier === "helicam" ? [0.18, 0.83, 0.75] : (peer.tier === "crowd" ? [0.25, 0.73, 0.31] : [0.35, 0.65, 1.0]));
+    pushBox(out, pPos, 0.32, camCol);
+    for (const ppt of getActivationPoints(peer)) {{
+      if (Math.hypot(ppt.act[0] - refEye[0], ppt.act[1] - refEye[1], ppt.act[2] - refEye[2]) > 350.0) continue;
+      const pRisk = Boolean(ppt.swap_risk);
+      const pCol = pRisk
+        ? [0.65 + 0.35 * pulse, 0.12 + 0.10 * pulse, 0.12 + 0.08 * pulse]
+        : [0.28, 0.62, 0.96];
+      drawRing3D(out, ppt.act, ppt.rad, pCol, pRisk ? (0.26 + 0.12 * pulse) : 0.20, 0.13);
+      pushBox(out, [ppt.act[0], ppt.act[1] + 0.35, ppt.act[2]], pRisk ? (0.24 + 0.10 * pulse) : 0.18, pCol);
+    }}
   }}
 
   // 3D Flightpath ribbon & anchor markers
@@ -1896,9 +2807,13 @@ function computeEyeAndTarget(c) {{
   const dx = parseFloat(document.getElementById("ovDx").value) || 0;
   const dy = parseFloat(document.getElementById("ovDy").value) || 0;
   const dz = parseFloat(document.getElementById("ovDz").value) || 0;
-  const spanWps = ((c.seg_e - c.seg_s) % N_WP + N_WP) % N_WP;
+  const pts = getActivationPoints(c);
+  const ap = pts[selectedActivationPointIdx] || pts[0] || {{ seg_s: c.seg_s, seg_e: c.seg_e }};
+  const segS = ap.seg_s ?? c.seg_s;
+  const segE = ap.seg_e ?? c.seg_e;
+  const spanWps = ((segE - segS) % N_WP + N_WP) % N_WP;
   const frac = (parseFloat(document.getElementById("carScrub").value) || 0) / 100.0;
-  const carWp = (c.seg_s + frac * Math.max(spanWps, 8)) % N_WP;
+  const carWp = (segS + frac * Math.max(spanWps, 8)) % N_WP;
   const carPos = wpPoint(carWp);
   const cType = document.getElementById("ovType").value;
 
@@ -1922,8 +2837,9 @@ function isNudgedOrFree() {{
     || Math.abs(parseFloat(document.getElementById("ovDz").value) || 0) > 1e-3;
 }}
 
-function renderPeek() {{
+function renderPeek(now = performance.now()) {{
   if (!gl || !glProg) return;
+  const pulse = 0.5 - 0.5 * Math.cos(((now || performance.now()) / 500) * Math.PI);
   const dw = glCanvas.clientWidth || 640, dh = glCanvas.clientHeight || 360;
   if (glCanvas.width !== dw || glCanvas.height !== dh) {{
     glCanvas.width = dw; glCanvas.height = dh;
@@ -1980,7 +2896,7 @@ function renderPeek() {{
   }};
 
   if (gmtOpaqueVerts > 0) drawBuf(gmtBuf, gmtOpaqueVerts);
-  const dyn = buildRoadAndCarMesh(c, carWp);
+  const dyn = buildRoadAndCarMesh(c, carWp, eyeW, pulse);
   gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
   gl.bufferData(gl.ARRAY_BUFFER, dyn, gl.DYNAMIC_DRAW);
   drawBuf(dynBuf, dyn.length / 6);
@@ -2126,14 +3042,17 @@ glCanvas.addEventListener("mousedown", e => {{
     lookY = e.clientY;
   }}
 }});
-window.addEventListener("mouseup", () => {{ lookDragging = false; lookDragged = false; }});
+window.addEventListener("mouseup", () => {{
+  if (lookDragged && cams[selectedIdx]) commitHistory("Rotate 3D aim");
+  lookDragging = false;
+  lookDragged = false;
+}});
 window.addEventListener("mousemove", e => {{
   if (!lookDragging || !cams[selectedIdx]) return;
   const c = cams[selectedIdx];
   if (!lookDragged) {{
     if (Math.hypot(e.clientX - lookStartX, e.clientY - lookStartY) <= 4) return;
     lookDragged = true;
-    pushUndo(c);
     const cType = document.getElementById("ovType").value;
     if (cType !== "StaticCam" && !document.getElementById("chkFreeLook").checked) {{
       // Seed c.aim from the current car tracking target so entering Free-Look never jumps
@@ -2166,11 +3085,33 @@ glCanvas.addEventListener("wheel", e => {{
   const el = document.getElementById("ovFov");
   const next = Math.max(8, Math.min(100, (parseFloat(el.value) || 34) + (e.deltaY > 0 ? 1.5 : -1.5)));
   el.value = next.toFixed(1);
-  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  if (cams[selectedIdx]) {{
+    queueOverride(cams[selectedIdx]);
+    commitHistory("Wheel FOV", {{ coalesceKey: `wheel_fov_${{cams[selectedIdx].name}}` }});
+  }}
   renderPeek();
 }}, {{ passive: false }});
 
 window.addEventListener("keydown", e => {{
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {{
+    const k = e.key.toLowerCase();
+    if (k === "s") {{
+      e.preventDefault();
+      saveStudioEdits();
+      return;
+    }}
+    if (k === "z" && !isInputFocused()) {{
+      e.preventDefault();
+      if (e.shiftKey) redoStudio();
+      else undoStudio();
+      return;
+    }}
+    if (k === "y" && !isInputFocused()) {{
+      e.preventDefault();
+      redoStudio();
+      return;
+    }}
+  }}
   if (isInputFocused()) return;
   if (e.code === "KeyF" && (previewActive() || document.activeElement === document.body)) {{
     e.preventDefault();
@@ -2180,9 +3121,6 @@ window.addEventListener("keydown", e => {{
   if (!previewActive()) return;
   if (["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","ShiftLeft","ControlLeft"].includes(e.code)) {{
     e.preventDefault();
-    if (!keysDown.has(e.code) && ["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE"].includes(e.code)) {{
-      pushUndo(cams[selectedIdx]);
-    }}
     keysDown.add(e.code);
   }}
 }});
@@ -2192,6 +3130,7 @@ window.addEventListener("blur", () => keysDown.clear());
 function freeCamTick(now) {{
   const dt = Math.min(0.1, (now - lastFrameT) / 1000.0);
   lastFrameT = now;
+  let drewMapThisTick = false;
   const moveActive = ["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE"].some(k => keysDown.has(k));
   if (moveActive && previewActive() && cams[selectedIdx]) {{
     const c = cams[selectedIdx];
@@ -2228,17 +3167,29 @@ function freeCamTick(now) {{
         c.aim = [c.aim[0] + sx, c.aim[1] + sy, c.aim[2] + sz];
       }}
       queueOverride(c);
-      renderPeek();
-      draw();
+      commitHistory("Move 3D camera", {{ coalesceKey: `wasd_${{c.name}}`, coalesceMs: 650 }});
+      updateSelectedMetrics(c);
+      renderPeek(now);
+      draw(now);
+      drewMapThisTick = true;
 
-      const newEye = computeEyeAndTarget(c).eyeW;
-      if (lastMeshEye && Math.hypot(newEye[0]-lastMeshEye[0], newEye[1]-lastMeshEye[1], newEye[2]-lastMeshEye[2]) > 60.0) {{
-        clearTimeout(meshFetchTimer);
-        meshFetchTimer = setTimeout(() => loadLocalGmtMeshAt(newEye, `${{c.name}}_fly`), 150);
-      }}
+      scheduleGmtMeshRefresh(computeEyeAndTarget(c).eyeW, `${{c.name}}_fly`);
     }}
   }} else {{
     document.getElementById("fsSpeedLabel").textContent = keysDown.has("ShiftLeft") ? "FAST" : (keysDown.has("ControlLeft") ? "SLOW" : "NORMAL");
+  }}
+  let drewPeekThisTick = moveActive && previewActive() && Boolean(cams[selectedIdx]);
+  if (
+    !drewMapThisTick &&
+    swapRiskPointCount > 0 &&
+    !document.hidden &&
+    document.getElementById("chkAct")?.checked &&
+    document.getElementById(`chkG${{ACTIVE_GROUP}}`)?.checked
+  ) {{
+    draw(now);
+  }}
+  if (!drewPeekThisTick && cams[selectedIdx] && !document.hidden && hasNearby3dSwapRisk(cams[selectedIdx])) {{
+    renderPeek(now);
   }}
   requestAnimationFrame(freeCamTick);
 }}
@@ -2268,13 +3219,13 @@ window.selectAnchor = i => {{ selectedAnchorIdx = i; renderAnchorTable(cams[sele
 window.editAnchor = (i, ax, val) => {{
   const c = cams[selectedIdx];
   c.anchors[i][ax] = parseFloat(val) || 0;
-  syncCamFlightpath(c);
+  syncCamFlightpath(c, "Edit flightpath point");
 }};
 window.delAnchor = i => {{
   const c = cams[selectedIdx];
   c.anchors.splice(i, 1);
   selectedAnchorIdx = Math.min(selectedAnchorIdx, c.anchors.length - 1);
-  syncCamFlightpath(c);
+  syncCamFlightpath(c, "Delete flightpath point");
 }};
 
 function formatMaskLabel(mask) {{
@@ -2284,7 +3235,14 @@ function formatMaskLabel(mask) {{
 }}
 
 function updateOvCountLabel() {{
-  document.getElementById("ovCount").textContent = `${{Object.keys(overrides).length}} override(s) queued`;
+  const el = document.getElementById("ovCount");
+  if (!el) return;
+  const ovCnt = Object.keys(overrides).length;
+  const hist = historyByGroup[String(ACTIVE_GROUP)];
+  const isDirty = Boolean(hist && hist.stack.length > 0 && hist.index !== hist.savedIndex);
+  const meta = draftMeta[String(ACTIVE_GROUP)] || {{ has_draft: false, saved_at: "" }};
+  const draftTxt = meta.has_draft ? ` · Draft saved${{meta.saved_at ? ' (' + meta.saved_at + ')' : ''}}` : "";
+  el.innerHTML = (isDirty ? `<span class="dirty-dot">● Unsaved studio edits</span> · ` : "") + `${{ovCnt}} override(s)${{draftTxt}}`;
 }}
 
 function queueOverride(c) {{
@@ -2346,6 +3304,7 @@ function getFilteredRows() {{
     if (filterMode === "heli" && c.tier !== "helicam") return false;
     if (filterMode === "shared" && !isShared) return false;
     if (filterMode === "crowd" && c.tier !== "crowd") return false;
+    if (filterMode === "swap" && !c.has_swap_risk) return false;
     if (q && !(c.name.toLowerCase().includes(q) || String(c.km).includes(q) || (c.tier || "").toLowerCase().includes(q))) return false;
     return true;
   }});
@@ -2375,6 +3334,7 @@ function renderList() {{
         <span>${{c.name}} <span style="color:#8b949e;font-weight:400;">km ${{c.km.toFixed(2)}}</span></span>
         <span>
           ${{isDel ? '<span class="badge b-del">DEL</span>' : ''}}
+          ${{!isDel && c.has_swap_risk ? '<span class="badge b-swap" title="Activation swap risk">SWAP</span>' : ''}}
           ${{c.type === "StaticCam" ? '<span class="badge b-static">STATIC</span>' : ''}}
           ${{isHeli ? '<span class="badge b-heli">HELI</span>' : (hasFp ? '<span class="badge b-fp">FLIGHT</span>' : '')}}
           ${{hasFp && isChase ? '<span class="badge b-zoom">CHASE</span>' : ''}}
@@ -2473,6 +3433,12 @@ function renderBulkInspector() {{
   const selCams = [...selectedIdxs].map(i => cams[i]).filter(Boolean);
   document.getElementById("bulkCountLabel").textContent = `${{selCams.length}} cameras selected`;
   document.getElementById("btnRegenSelected").textContent = `Regenerate Selected (${{selCams.length}})`;
+  const bulkSwapBtn = document.getElementById("btnBulkResolveSwap");
+  if (bulkSwapBtn) {{
+    const riskCams = selCams.filter(c => !overrides[c.name]?.delete && c.has_swap_risk);
+    bulkSwapBtn.style.display = riskCams.length > 0 ? "inline-block" : "none";
+    bulkSwapBtn.textContent = `Auto-Resolve Swap Risks (${{riskCams.length}})`;
+  }}
   document.querySelectorAll(".bulk-grp-chk").forEach(chk => {{
     const g = parseInt(chk.dataset.g, 10);
     const bit = 1 << (g - 1);
@@ -2529,15 +3495,19 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
     document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
   }}
 
-  document.getElementById("selMetrics").innerHTML = `
-    <div><span>Eye/Ground</span><b>${{c.dy_g >= 0 ? '+' : ''}}${{c.dy_g}}m</b></div>
-    <div><span>Eye/Road</span><b>${{c.dy_r >= 0 ? '+' : ''}}${{c.dy_r}}m</b></div>
-    <div><span>Horiz Dist</span><b>${{c.h_dist}}m</b></div>
-    <div><span>LOS Span</span><b>${{c.vis_m}}m</b></div>
-    <div><span>Act Radius</span><b>${{c.rad}}m</b></div>
-    <div><span>Foliage Hints</span><b>${{c.fol_hits ?? 0}}</b></div>
-  `;
+  updateSelectedMetrics(c);
   const ov = overrides[c.name] || {{}};
+  if (typeof c._live_ground_y !== "number") {{
+    if (Math.abs(ov.dx || 0) < 1e-3 && Math.abs(ov.dz || 0) < 1e-3) {{
+      c._live_ground_y = Number((c.pos[1] - (c.dy_g ?? 0)).toFixed(3));
+    }} else {{
+      const effP = getCameraWorldPos(c);
+      fetchGroundY(effP[0], effP[2], effP[1] - (c.dy_g ?? 2.0)).then(gy => {{
+        c._live_ground_y = gy;
+        if (cams[selectedIdx]?.name === c.name) updateSelectedMetrics(c);
+      }});
+    }}
+  }}
   const f1 = ov.flags1 ?? c.flags1 ?? 0;
   document.getElementById("ovDx").value = ov.dx ?? 0;
   document.getElementById("ovDy").value = ov.dy ?? 0;
@@ -2564,7 +3534,7 @@ function selectCam(idx, doFocus, preserveMulti = false) {{
   renderAnchorTable(c);
   renderList();
   if (doFocus) focusCam(c); else draw();
-  loadLocalGmtMeshAt(c.pos, c.name);
+  loadLocalGmtMeshAt(getCameraWorldPos(c), c.name);
 }}
 
 // Group sharing checkboxes (single cam)
@@ -2582,6 +3552,7 @@ document.querySelectorAll(".grp-chk").forEach(chk => chk.addEventListener("chang
   c.groups_mask = mask;
   document.getElementById("grpMaskLabel").textContent = formatMaskLabel(mask);
   queueOverride(c);
+  commitHistory("Share camera groups");
   refreshHeaderAndSummary();
   renderList();
 }}));
@@ -2600,6 +3571,7 @@ document.querySelectorAll(".bulk-grp-chk").forEach(chk => chk.addEventListener("
     c.groups_mask = mask;
     overrides[c.name] = {{ ...(overrides[c.name] || {{}}), groups_mask: mask }};
   }}
+  commitHistory("Bulk share groups");
   updateOvCountLabel();
   renderBulkInspector();
   refreshHeaderAndSummary();
@@ -2626,18 +3598,24 @@ document.getElementById("btnBulkDel").addEventListener("click", () => {{
     const c = cams[idx];
     if (c) overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: true }};
   }}
-  updateOvCountLabel();
+  updateSwapRisk();
+  commitHistory("Bulk delete cameras");
+  if (cams[selectedIdx]) updateActivationPointInspector(cams[selectedIdx]);
   renderList();
   draw();
+  renderPeek();
 }});
 document.getElementById("btnBulkRestore").addEventListener("click", () => {{
   for (const idx of selectedIdxs) {{
     const c = cams[idx];
     if (c && overrides[c.name]) overrides[c.name].delete = false;
   }}
-  updateOvCountLabel();
+  updateSwapRisk();
+  commitHistory("Bulk restore cameras");
+  if (cams[selectedIdx]) updateActivationPointInspector(cams[selectedIdx]);
   renderList();
   draw();
+  renderPeek();
 }});
 document.getElementById("btnBulkClearFp").addEventListener("click", () => {{
   for (const idx of selectedIdxs) {{
@@ -2648,7 +3626,7 @@ document.getElementById("btnBulkClearFp").addEventListener("click", () => {{
     c.mov_rate = 0;
     overrides[c.name] = {{ ...(overrides[c.name] || {{}}), flightpath_anchors: [], movement_rate: 0 }};
   }}
-  updateOvCountLabel();
+  commitHistory("Bulk clear flightpaths");
   refreshHeaderAndSummary();
   renderList();
   draw();
@@ -2692,7 +3670,7 @@ document.getElementById("btnApplyBulk").addEventListener("click", () => {{
     overrides[c.name] = ov;
   }}
   document.getElementById("bkDy").value = 0;
-  updateOvCountLabel();
+  commitHistory("Bulk edit cameras");
   renderBulkInspector();
   refreshHeaderAndSummary();
   renderList();
@@ -2700,11 +3678,202 @@ document.getElementById("btnApplyBulk").addEventListener("click", () => {{
   renderPeek();
 }});
 document.getElementById("btnRegenSelected").addEventListener("click", () => openRegenWizard("selected"));
+document.getElementById("btnBulkResolveSwap").addEventListener("click", () => {{
+  const riskNames = [...selectedIdxs]
+    .map(i => cams[i])
+    .filter(c => c && !overrides[c.name]?.delete && c.has_swap_risk)
+    .map(c => c.name);
+  if (riskNames.length) autoResolveSelectedSwaps(riskNames);
+}});
+
+function resolveSwapsOfflineJS(targetNames) {{
+  const targetSet = new Set(targetNames);
+  const n = (DATA.track_wp_xyz || []).length;
+  const totalLen = DATA.track_len_exact_m || DATA.track_len_m || 1;
+  if (!n || !DATA.track_s?.length) return {{ ok: true, resolved: true, expanded_to_peers: false, adjusted_cameras: [], remaining_conflicts: 0, updates: [] }};
+
+  const orig = cams.map(c => getActivationPoints(c).map(pt => ({{ wp: ((Math.round(pt.act_wp) % n) + n) % n, rad: Number(pt.rad) || 14.0 }})));
+
+  function countTarget(focusSet) {{
+    updateSwapRisk();
+    let cnt = 0;
+    for (const c of cams) {{
+      if (overrides[c.name]?.delete || !focusSet.has(c.name)) continue;
+      for (const pt of getActivationPoints(c)) if (pt.swap_risk) cnt++;
+    }}
+    return cnt;
+  }}
+
+  function solveSet(movableSet) {{
+    const focusSet = new Set([...targetSet, ...movableSet]);
+    let bestCnt = countTarget(focusSet);
+    const wpStep = Math.max(1, Math.round(10.0 / Math.max(1.0, DATA.wp_step_m || 5.0)));
+    for (let rnd = 0; rnd < 3 && bestCnt > 0; rnd++) {{
+      let changed = false;
+      const order = [];
+      for (const c of cams) {{
+        if (overrides[c.name]?.delete) continue;
+        const pts = getActivationPoints(c);
+        for (let pi = 0; pi < pts.length; pi++) {{
+          const wp = ((Math.round(pts[pi].act_wp) % n) + n) % n;
+          order.push({{ c, pt: pts[pi], pi, wp, s: DATA.track_s[wp] || 0 }});
+        }}
+      }}
+      order.sort((a, b) => a.s - b.s || a.c.idx - b.c.idx || a.pi - b.pi);
+      for (let oi = 0; oi < order.length; oi++) {{
+        const item = order[oi];
+        if (!movableSet.has(item.c.name)) continue;
+        const prevS = order[(oi - 1 + order.length) % order.length].s;
+        const nextS = order[(oi + 1) % order.length].s;
+        const gapBwd = ((item.s - prevS) + totalLen) % totalLen || totalLen * 0.5;
+        const gapFwd = ((nextS - item.s) + totalLen) % totalLen || totalLen * 0.5;
+        const maxBwd = Math.max(0, Math.min(140, gapBwd - Math.min(20, 0.25 * gapBwd)));
+        const maxFwd = Math.max(0, Math.min(140, gapFwd - Math.min(20, 0.25 * gapFwd)));
+        const bwdWps = Math.floor(maxBwd / Math.max(1.0, DATA.wp_step_m || 5.0));
+        const fwdWps = Math.floor(maxFwd / Math.max(1.0, DATA.wp_step_m || 5.0));
+        const savedWp = item.pt.act_wp, savedAct = [...item.pt.act], savedRad = item.pt.rad;
+        let bestChoice = {{ wp: savedWp, rad: savedRad, cnt: bestCnt }};
+        for (let rel = -bwdWps; rel <= fwdWps; rel += wpStep) {{
+          const wpC = ((savedWp + rel) % n + n) % n;
+          for (const radC of [savedRad, 6.0, 9.0, 12.0]) {{
+            item.pt.act_wp = wpC;
+            item.pt.act = wpPoint(wpC);
+            item.pt.rad = radC;
+            const cCnt = countTarget(focusSet);
+            if (cCnt < bestChoice.cnt) bestChoice = {{ wp: wpC, rad: radC, cnt: cCnt }};
+          }}
+        }}
+        item.pt.act_wp = bestChoice.wp;
+        item.pt.act = wpPoint(bestChoice.wp);
+        item.pt.rad = bestChoice.rad;
+        if (bestChoice.cnt < bestCnt) {{ bestCnt = bestChoice.cnt; changed = true; }}
+        else {{ item.pt.act_wp = savedWp; item.pt.act = savedAct; item.pt.rad = savedRad; }}
+      }}
+      if (!changed) break;
+    }}
+    return bestCnt;
+  }}
+
+  let rem = solveSet(new Set(targetSet));
+  let expanded = false;
+  if (rem > 0) {{
+    updateSwapRisk();
+    const peers = new Set(targetSet);
+    for (const c of cams) {{
+      if (!targetSet.has(c.name) || overrides[c.name]?.delete) continue;
+      for (const pt of getActivationPoints(c)) {{
+        if (pt.swap_risk?.peers) for (const p of pt.swap_risk.peers) peers.add(p);
+      }}
+    }}
+    if (peers.size > targetSet.size) {{
+      expanded = true;
+      rem = solveSet(peers);
+    }}
+  }}
+  const updates = [];
+  for (let ci = 0; ci < cams.length; ci++) {{
+    const pts = getActivationPoints(cams[ci]);
+    for (let pi = 0; pi < pts.length; pi++) {{
+      const o = orig[ci][pi];
+      if (pts[pi].act_wp !== o.wp || Math.abs(pts[pi].rad - o.rad) > 1e-3) {{
+        updates.push({{ camera: cams[ci].name, point_idx: pi, act_wp: pts[pi].act_wp, act: [...pts[pi].act], rad: pts[pi].rad }});
+      }}
+    }}
+  }}
+  return {{
+    ok: true,
+    resolved: rem === 0,
+    expanded_to_peers: expanded,
+    adjusted_cameras: [...new Set(updates.map(u => u.camera))].sort(),
+    remaining_conflicts: rem,
+    updates,
+  }};
+}}
+
+async function autoResolveSelectedSwaps(targetNames) {{
+  if (!DATA.loaded || !targetNames?.length) return;
+  const statusEl = document.getElementById("ovCount");
+  statusEl.textContent = "Resolving activation swap risk chronologically...";
+  let res;
+  if (location.protocol === "file:") {{
+    res = resolveSwapsOfflineJS(targetNames);
+  }} else {{
+    try {{
+      const r = await fetch("/api/resolve-swaps", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          group: ACTIVE_GROUP,
+          cameras: stripTransientRiskFromCams(cams),
+          overrides,
+          target_cameras: targetNames,
+        }}),
+      }});
+      res = await r.json();
+      if (!r.ok || !res.ok) {{
+        statusEl.innerHTML = `<span style="color:#f85149;">Auto-resolve error: ${{res.error || r.status}}</span>`;
+        return;
+      }}
+    }} catch (err) {{
+      statusEl.innerHTML = `<span style="color:#f85149;">Auto-resolve error: ${{err}}</span>`;
+      return;
+    }}
+  }}
+
+  const updates = res.updates || [];
+  if (updates.length) {{
+    const camByName = new Map(cams.map(c => [c.name, c]));
+    for (const u of updates) {{
+      const cam = camByName.get(u.camera);
+      if (!cam) continue;
+      const pts = getActivationPoints(cam);
+      const pt = pts[u.point_idx];
+      if (!pt) continue;
+      pt.act_wp = u.act_wp;
+      pt.act = [...u.act];
+      pt.rad = u.rad;
+      syncPrimaryActivationPoint(cam);
+      overrides[cam.name] = {{
+        ...(overrides[cam.name] || {{}}),
+        act_wp: cam.act_wp,
+        activation_points: pts.map(p => ({{ act: [...p.act], rad: p.rad, act_wp: p.act_wp }})),
+      }};
+    }}
+    updateActivationSegments();
+    commitHistory("Auto-resolve swap risk");
+    refreshHeaderAndSummary();
+    if (cams[selectedIdx]) {{
+      updateActivationPointInspector(cams[selectedIdx]);
+      updateSelectedMetrics(cams[selectedIdx]);
+    }}
+    if (selectedIdxs.size > 1) renderBulkInspector();
+    renderList();
+    draw();
+    renderPeek();
+  }}
+  const adj = (res.adjusted_cameras || []).join(", ");
+  if (res.resolved) {{
+    statusEl.innerHTML = `<span style="color:#3fb950;">Auto-resolved swap risk${{adj ? ' (adjusted: ' + adj + ')' : ''}}</span>`;
+  }} else {{
+    statusEl.innerHTML = `<span style="color:#d29922;">Reduced swap risk (${{res.remaining_conflicts}} remaining${{adj ? '; adjusted: ' + adj : ''}})</span>`;
+  }}
+}}
 
 // Switch group
 document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", async () => {{
   const g = parseInt(b.dataset.g, 10);
+  if (g === ACTIVE_GROUP) return;
   if (location.protocol === "file:") return;
+  const curHist = ensureGroupHistory(ACTIVE_GROUP);
+  if (curHist.index >= 0 && curHist.stack.length) {{
+    curHist.stack[curHist.index] = buildHistorySnapshot(curHist.stack[curHist.index].label || "Edit", curHist.stack[curHist.index].coalesceKey);
+  }}
+  const targetHist = historyByGroup[String(g)];
+  if (targetHist && targetHist.index >= 0 && targetHist.stack.length) {{
+    ACTIVE_GROUP = g;
+    restoreHistoryEntry(targetHist.stack[targetHist.index]);
+    return;
+  }}
   const r = await fetch("/api/switch-group", {{
     method: "POST",
     headers: {{ "Content-Type": "application/json" }},
@@ -2715,9 +3884,13 @@ document.querySelectorAll(".gbtn").forEach(b => b.addEventListener("click", asyn
   ACTIVE_GROUP = st.active_group;
   GROUP_COUNTS = st.group_counts;
   cams = st.cams || [];
+  overrides = st.overrides || {{}};
+  draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(st.has_draft), saved_at: st.draft_saved_at || "" }};
   groupCams[String(g)] = cams;
+  updateSwapRisk();
+  resetGroupHistory(ACTIVE_GROUP, true);
   refreshHeaderAndSummary();
-  selectCam(0, true);
+  selectCam(cams.length ? 0 : -1, true);
 }}));
 
 // ======================== 3-STEP REGENERATE WIZARD ========================
@@ -2955,9 +4128,12 @@ async function runWizardGenerate() {{
     GROUP_COUNTS = st.group_counts || GROUP_COUNTS;
     DATA.gen_params = st.gen_params || DATA.gen_params;
     cams = st.cams || [];
+    if (wizScope === "full") overrides = {{}};
     groupCams[String(ACTIVE_GROUP)] = cams;
     regenHighlight = new Set(st.regenerated_names || []);
     document.getElementById("regenModal").classList.remove("open");
+    updateSwapRisk();
+    commitHistory(wizScope === "selected" ? "Regenerate selected cameras" : "Regenerate group cameras");
     refreshHeaderAndSummary();
     if (wizScope === "selected" && regenHighlight.size > 0) {{
       const newIdxs = cams.filter(c => regenHighlight.has(c.name)).map(c => c.idx);
@@ -3016,15 +4192,27 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
     return;
   }}
   const aud = res.audit || {{}};
+  const prevName = cams[selectedIdx]?.name;
+  cams = res.cams || cams;
+  overrides = {{}};
+  draftMeta[String(ACTIVE_GROUP)] = {{ has_draft: Boolean(res.has_draft), saved_at: res.draft_saved_at || "" }};
+  if (res.group_counts) GROUP_COUNTS = res.group_counts;
   groupCams[String(ACTIVE_GROUP)] = cams;
   for (let group = 1; group <= 4; group++) {{
     if (group !== ACTIVE_GROUP) delete groupCams[String(group)];
   }}
+  updateSwapRisk();
+  resetGroupHistory(ACTIVE_GROUP, true);
+  refreshHeaderAndSummary();
+  const nextIdx = prevName ? Math.max(0, cams.findIndex(c => c.name === prevName)) : 0;
+  selectCam(cams.length ? nextIdx : -1, false);
   loadVisibleGroupOverlays(true);
   const cLine = aud.lines?.center || {{}};
+  const swapCnt = aud.swap_risk_camera_count ?? 0;
+  const swapHtml = swapCnt > 0 ? `<span style="color:#f85149;">Swap risk=${{swapCnt}}</span>` : `Swap risk=0`;
   document.getElementById("ovCount").innerHTML =
     `<span style="color:#3fb950;">Saved (${{res.mode}}): ${{res.saved_path}}</span><br>` +
-    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}}`;
+    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}} · ${{swapHtml}}`;
 }});
 
 function setDrawMode(on) {{
@@ -3083,9 +4271,9 @@ async function createCameraAt(wx, wz) {{
   cams.push(newCam);
   groupCams[String(ACTIVE_GROUP)] = cams;
   updateActivationSegments();
+  commitHistory("Add camera");
   refreshHeaderAndSummary();
   selectCam(cams.length - 1, false);
-  document.getElementById("ovCount").textContent = "Camera added — click Apply & Save .CAM to write it";
 }}
 
 document.getElementById("btnAddCamera").addEventListener("click", () => {{
@@ -3101,6 +4289,7 @@ document.getElementById("btnClearPath").addEventListener("click", () => {{
   c.mov_rate = 0;
   document.getElementById("ovMovRate").value = 0;
   queueOverride(c);
+  commitHistory("Clear flightpath");
   renderAnchorTable(c);
   renderList();
   draw();
@@ -3124,6 +4313,7 @@ document.getElementById("btnNewFpCam").addEventListener("click", () => {{
     act_wp: wp,
     seg_s: wp,
     seg_e: (wp + 20) % N_WP,
+    activation_points: [{{ act: [ap[0], ap[1], ap[2]], rad: 14.0, act_wp: wp }}],
     km: Number(((wp * (DATA.wp_step_m || 5)) / 1000).toFixed(3)),
     fov: 34.0,
     fov_min: 34.0,
@@ -3147,6 +4337,9 @@ document.getElementById("btnNewFpCam").addEventListener("click", () => {{
     is_added: true,
   }};
   cams.push(newCam);
+  groupCams[String(ACTIVE_GROUP)] = cams;
+  updateActivationSegments();
+  commitHistory("Add flightpath camera");
   refreshHeaderAndSummary();
   selectCam(newIdx, false);
   setDrawMode(true);
@@ -3161,26 +4354,25 @@ document.getElementById("btnSnapPath3d").addEventListener("click", () => {{
   document.getElementById("ovDx").value = 0;
   document.getElementById("ovDy").value = 0;
   document.getElementById("ovDz").value = 0;
-  syncCamFlightpath(c);
+  syncCamFlightpath(c, "Snap flightpath point");
 }});
 
-document.getElementById("btnUndo3d").addEventListener("click", () => {{
-  const snap = undoStack.pop();
-  const c = cams[selectedIdx];
-  if (!snap || !c || snap.name !== c.name) return;
-  document.getElementById("ovDx").value = snap.dx;
-  document.getElementById("ovDy").value = snap.dy;
-  document.getElementById("ovDz").value = snap.dz;
-  document.getElementById("ovFov").value = snap.fov;
-  c.aim = snap.aim;
-  queueOverride(c);
-  renderPeek();
-}});
+document.getElementById("btnUndo").addEventListener("click", undoStudio);
+document.getElementById("btnRedo").addEventListener("click", redoStudio);
+document.getElementById("btnUndo3d").addEventListener("click", undoStudio);
+document.getElementById("btnRedo3d").addEventListener("click", redoStudio);
 document.getElementById("btnReset3d").addEventListener("click", () => {{
+  const c = cams[selectedIdx];
   document.getElementById("ovDx").value = 0;
   document.getElementById("ovDy").value = 0;
   document.getElementById("ovDz").value = 0;
-  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  if (c) {{
+    queueOverride(c);
+    commitHistory("Reset 3D nudge");
+    updateSelectedMetrics(c);
+    draw();
+    scheduleGmtMeshRefresh(getCameraWorldPos(c), `${{c.name}}_reset`);
+  }}
   renderPeek();
 }});
 
@@ -3209,13 +4401,24 @@ document.getElementById("btnWide3d").addEventListener("click", () => {{
 }});
 document.getElementById("btnFullscreen").addEventListener("click", toggleFullscreen);
 document.getElementById("btnExitFs").addEventListener("click", () => document.exitFullscreen());
-["carScrub","ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovType","ovFlags","ovMovRate"].forEach(id =>
+document.getElementById("carScrub").addEventListener("input", () => renderPeek());
+["ovDx","ovDy","ovDz","ovFov","ovMinFov","ovMaxZoom","ovClipFar","ovType","ovFlags","ovMovRate"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => {{
     const c = cams[selectedIdx];
-    if (c && id === "ovMovRate") c.mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
-    if (c && id === "ovFov") {{ manualWheelFov = false; c.fov = parseFloat(document.getElementById("ovFov").value) || c.fov; }}
-    if (c && id === "ovMinFov") c.min_fov = parseFloat(document.getElementById("ovMinFov").value) || 5.0;
+    if (!c) return;
+    if (id === "ovMovRate") c.mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
+    if (id === "ovFov") {{ manualWheelFov = false; c.fov = parseFloat(document.getElementById("ovFov").value) || c.fov; }}
+    if (id === "ovMinFov") c.min_fov = parseFloat(document.getElementById("ovMinFov").value) || 5.0;
+    queueOverride(c);
+    commitHistory(`Edit ${{id}}`, {{ coalesceKey: `inp_${{id}}_${{c.name}}` }});
+    updateSelectedMetrics(c);
+    document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
+    renderList();
+    draw();
     renderPeek();
+    if (id === "ovDx" || id === "ovDy" || id === "ovDz") {{
+      scheduleGmtMeshRefresh(getCameraWorldPos(c), `${{c.name}}_nudge`);
+    }}
   }})
 );
 document.getElementById("ovActPoint").addEventListener("change", e => {{
@@ -3223,6 +4426,7 @@ document.getElementById("ovActPoint").addEventListener("change", e => {{
   const c = cams[selectedIdx];
   if (c) {{
     updateActivationPointInspector(c);
+    updateSelectedMetrics(c);
     draw();
     renderPeek();
   }}
@@ -3237,7 +4441,10 @@ document.getElementById("ovActWp").addEventListener("input", e => {{
   point.act = wpPoint(point.act_wp);
   updateActivationSegments();
   syncPrimaryActivationPoint(c);
+  updateActivationPointInspector(c);
   queueOverride(c);
+  commitHistory("Edit activation waypoint", {{ coalesceKey: `actwp_${{c.name}}_${{selectedActivationPointIdx}}` }});
+  updateSelectedMetrics(c);
   renderList();
   document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
   draw();
@@ -3249,19 +4456,30 @@ document.getElementById("ovActRadius").addEventListener("input", e => {{
   if (!c || !Number.isFinite(value) || value <= 0) return;
   getActivationPoints(c)[selectedActivationPointIdx].rad = value;
   syncPrimaryActivationPoint(c);
+  updateSwapRisk();
+  updateActivationPointInspector(c);
   queueOverride(c);
+  commitHistory("Edit activation radius", {{ coalesceKey: `actrad_${{c.name}}_${{selectedActivationPointIdx}}` }});
+  updateSelectedMetrics(c);
+  renderList();
   draw();
   renderPeek();
 }});
 document.getElementById("ovAutoZoom").addEventListener("change", () => {{
   manualWheelFov = false;
-  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  if (cams[selectedIdx]) {{
+    queueOverride(cams[selectedIdx]);
+    commitHistory("Toggle Auto-Zoom");
+  }}
   renderPeek();
   renderList();
 }});
 document.getElementById("ovChasePath").addEventListener("change", () => {{
   updateMovRateLabel();
-  if (cams[selectedIdx]) queueOverride(cams[selectedIdx]);
+  if (cams[selectedIdx]) {{
+    queueOverride(cams[selectedIdx]);
+    commitHistory("Toggle Chase Path");
+  }}
   renderPeek();
   renderList();
 }});
@@ -3280,16 +4498,18 @@ document.getElementById("btnPlay").addEventListener("click", () => {{
   }}
 }});
 
-document.getElementById("btnSaveOv").addEventListener("click", () => {{
-  if (cams[selectedIdx]) {{ queueOverride(cams[selectedIdx]); renderList(); }}
-}});
+document.getElementById("btnSaveDraft").addEventListener("click", saveStudioEdits);
+document.getElementById("btnDiscardDraft").addEventListener("click", discardStudioDraft);
 document.getElementById("btnDelCam").addEventListener("click", () => {{
   const c = cams[selectedIdx];
   if (!c) return;
   overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: !(overrides[c.name]?.delete) }};
-  updateOvCountLabel();
+  updateSwapRisk();
+  commitHistory(overrides[c.name].delete ? "Delete camera" : "Restore camera");
+  updateActivationPointInspector(c);
   renderList();
   draw();
+  renderPeek();
 }});
 document.getElementById("btnDownloadOv").addEventListener("click", () => {{
   const added = cams.filter(c => c.is_added).map(c => ({{
@@ -3534,8 +4754,15 @@ function hydrateTrackPayload(payload) {{
   ACTIVE_GROUP = payload.active_group || 2;
   groupCams = {{ [String(ACTIVE_GROUP)]: cams }};
   GROUP_COUNTS = payload.group_counts || {{ "1": 0, "2": cams.length, "3": 0, "4": 0 }};
-  Object.keys(overrides).forEach(k => delete overrides[k]);
-  undoStack.length = 0;
+  overrides = {{ ...(payload.overrides || {{}}) }};
+  historyByGroup = {{}};
+  draftMeta = {{
+    [String(ACTIVE_GROUP)]: {{
+      has_draft: Boolean(payload.has_draft),
+      saved_at: payload.draft_saved_at || "",
+    }},
+  }};
+  if (location.protocol === "file:") restoreOfflineDraftIfAvailable(ACTIVE_GROUP);
   meshCache.clear();
   lastMeshEye = null;
   gmtOpaqueVerts = 0;
@@ -3547,7 +4774,8 @@ function hydrateTrackPayload(payload) {{
   setFreeLook(false);
   toggleAddCameraMode(false);
   BOUNDS = computeBounds();
-  document.getElementById("ovCount").textContent = "0 overrides queued";
+  updateSwapRisk();
+  resetGroupHistory(ACTIVE_GROUP, true);
   refreshHeaderAndSummary();
   fitLap();
   selectCam(0, false);
@@ -3593,6 +4821,16 @@ document.getElementById("btnBrowseFolder").addEventListener("click", async () =>
   }}
 }});
 
+window.addEventListener("beforeunload", e => {{
+  if (hasAnyUnsavedEdits()) {{
+    e.preventDefault();
+    e.returnValue = "";
+  }}
+}});
+
+if (location.protocol === "file:" && restoreOfflineDraftIfAvailable(ACTIVE_GROUP)) {{}}
+updateSwapRisk();
+resetGroupHistory(ACTIVE_GROUP, true);
 refreshHeaderAndSummary();
 resize();
 fitLap();
@@ -3705,6 +4943,7 @@ class ViewerSession:
             "heli_auto_zoom": True,
         }
         self.group_cams: dict[int, list[dict]] = {}
+        self.group_overrides: dict[int, dict] = {}
         if initial_cams is not None:
             self.group_cams[self.active_group] = initial_cams
         self.group_counts = self._compute_group_counts()
@@ -3727,11 +4966,62 @@ class ViewerSession:
                 return mm
         return None
 
+    def _draft_file_path(self) -> Path | None:
+        if self.layout is not None:
+            return self.layout.cache_dir / "studio_edits.json"
+        if self.cand_cache_path is not None:
+            return self.cand_cache_path.parent / "studio_edits.json"
+        return None
+
+    def _read_draft_store(self) -> dict:
+        p = self._draft_file_path()
+        slug = self.layout.slug if self.layout else "track"
+        empty = {"version": 1, "slug": slug, "groups": {}}
+        if p is None or not p.exists():
+            return empty
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return empty
+        if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
+            return empty
+        data.setdefault("version", 1)
+        data.setdefault("slug", slug)
+        return data
+
+    def _write_draft_store(self, store: dict) -> Path | None:
+        p = self._draft_file_path()
+        if p is None:
+            return None
+        groups = store.get("groups") or {}
+        if not groups:
+            if p.exists():
+                p.unlink()
+            return p
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(store, indent=2), encoding="utf-8")
+        return p
+
+    def _draft_meta_for_group(self, group: int) -> dict:
+        store = self._read_draft_store()
+        groups = store.get("groups") or {}
+        entry = groups.get(str(group))
+        draft_groups = sorted(int(g) for g in groups.keys() if str(g).isdigit())
+        return {
+            "has_draft": isinstance(entry, dict) and isinstance(entry.get("cams"), list),
+            "draft_saved_at": str(entry.get("saved_at", "")) if isinstance(entry, dict) else "",
+            "draft_groups": draft_groups,
+        }
+
     def _compute_group_counts(self) -> dict[str, int]:
         from rf2camtool import cam_gen
 
         src = self.out_cam_path if (self.out_cam_path and self.out_cam_path.exists()) else (self.layout.cam_path if self.layout else None)
         counts = cam_gen._group_counts_from_cam(src)
+        store = self._read_draft_store()
+        for g_key, entry in (store.get("groups") or {}).items():
+            if str(g_key).isdigit() and isinstance(entry, dict) and isinstance(entry.get("cams"), list):
+                counts[int(g_key)] = len(entry["cams"])
         for g, clist in self.group_cams.items():
             counts[g] = len(clist)
         return {str(k): int(v) for k, v in counts.items()}
@@ -3743,6 +5033,29 @@ class ViewerSession:
             return self.group_cams[group]
         if self.track is None:
             return []
+        store = self._read_draft_store()
+        draft_entry = (store.get("groups") or {}).get(str(group))
+        if isinstance(draft_entry, dict) and isinstance(draft_entry.get("cams"), list):
+            recs = [dict(c) for c in draft_entry["cams"]]
+            n = len(self.track.pts)
+            point_anchors = [
+                (cam_idx, pt_idx, int(pt.get("act_wp", cam.get("act_wp", 0))) % n)
+                for cam_idx, cam in enumerate(recs)
+                for pt_idx, pt in enumerate(cam.get("activation_points") or [{"act_wp": cam.get("act_wp", 0)}])
+            ]
+            if point_anchors:
+                segments = cam_gen.activation_segments_for_anchors(self.track, point_anchors)
+                for cam_idx, cam in enumerate(recs):
+                    pts = cam.get("activation_points")
+                    if isinstance(pts, list) and pts:
+                        for pt_idx, pt in enumerate(pts):
+                            pt["seg_s"], pt["seg_e"], pt["span_m"] = segments[(cam_idx, pt_idx)]
+                        cam["seg_s"] = pts[0]["seg_s"]
+                        cam["seg_e"] = pts[0]["seg_e"]
+                        cam["vis_m"] = pts[0]["span_m"]
+            self.group_cams[group] = recs
+            self.group_overrides[group] = dict(draft_entry.get("overrides") or {})
+            return recs
         src = self.out_cam_path if (self.out_cam_path and self.out_cam_path.exists()) else (self.layout.cam_path if self.layout else None)
         if src and src.exists():
             placed = cam_gen.parse_cam_group_to_placed(src, self.track, group, geom=self.geom)
@@ -3750,9 +5063,12 @@ class ViewerSession:
         else:
             recs = []
         self.group_cams[group] = recs
+        self.group_overrides[group] = {}
         return recs
 
     def build_studio_payload(self) -> dict:
+        from rf2camtool import cam_gen
+
         with self.lock:
             if self.track is None or self.geom is None:
                 return empty_studio_payload(self.active_group)
@@ -3778,11 +5094,14 @@ class ViewerSession:
                 "gen_params": self.gen_params,
                 "track_xyz": np.round(pts_sub, 2).tolist(),
                 "track_wp_xyz": np.round(self.track.pts, 2).tolist(),
+                "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(self.track), 2).tolist(),
                 "track_s": np.round(self.track.s, 3).tolist(),
                 "track_hp": hp_sub.astype(int).tolist(),
                 "g1_xz": np.round(self.g1_positions[:, [0, 2]], 1).tolist() if len(self.g1_positions) else [],
                 "crowd_xz": np.round(crowd_pts[:: (4 if len(crowd_pts) > 200 else 1), [0, 2]], 1).tolist() if len(crowd_pts) else [],
                 "cams": cams,
+                "overrides": self.group_overrides.get(self.active_group, {}),
+                **self._draft_meta_for_group(self.active_group),
             }
 
     def list_tracks_info(self, rf2_root_override: Path | None = None) -> dict:
@@ -3844,12 +5163,6 @@ class ViewerSession:
             g1_world = cam_gen.extract_group_positions_world(orig_blocks, group_bit=1)
 
             self._set_progress(True, 0.88, "Loading camera groups...", f"Loading Group {group} from .CAM...")
-            src_cam = layout.default_out_cam if layout.default_out_cam.exists() else layout.cam_path
-            if src_cam and src_cam.exists():
-                placed = cam_gen.parse_cam_group_to_placed(src_cam, track, group, geom=geom)
-            else:
-                placed = []
-            recs = serialize_placed_cams([asdict(c) for c in placed], track)
             tgt_count = cam_gen.compute_target_count(track.total_len)
 
             with self.lock:
@@ -3861,7 +5174,9 @@ class ViewerSession:
                 self.active_group = int(group)
                 self.out_cam_path = layout.default_out_cam
                 self.cand_cache_path = cand_cache
-                self.group_cams = {int(group): recs}
+                self.group_cams = {}
+                self.group_overrides = {}
+                recs = self._load_group_if_needed(int(group))
                 self.gen_params = {
                     "preset": "spectator",
                     "target_count": tgt_count,
@@ -3914,6 +5229,75 @@ class ViewerSession:
                 "active_group": self.active_group,
                 "group_counts": self.group_counts,
                 "cams": cams,
+                "overrides": self.group_overrides.get(group, {}),
+                **self._draft_meta_for_group(group),
+            }
+
+    def save_draft(self, payload: dict) -> dict:
+        if self.track is None or self.layout is None:
+            raise RuntimeError("Save Studio Edits requires a loaded track.")
+        group = int(payload.get("group") or self.active_group)
+        if group not in (1, 2, 3, 4):
+            raise ValueError(f"Invalid camera group: {group}")
+        with self.lock:
+            raw_cams = payload.get("cameras")
+            if raw_cams is None:
+                raw_cams = self._load_group_if_needed(group)
+            ov_map = dict(payload.get("overrides") or {})
+            cleaned_cams = []
+            for cam in raw_cams:
+                c_copy = dict(cam)
+                if isinstance(c_copy.get("activation_points"), list):
+                    c_copy["activation_points"] = [
+                        {k: v for k, v in pt.items() if k != "swap_risk"}
+                        for pt in c_copy["activation_points"]
+                    ]
+                c_copy.pop("has_swap_risk", None)
+                c_copy.pop("_live_ground_y", None)
+                cleaned_cams.append(c_copy)
+            saved_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            store = self._read_draft_store()
+            store["slug"] = self.layout.slug
+            store.setdefault("groups", {})[str(group)] = {
+                "saved_at": saved_at,
+                "cams": cleaned_cams,
+                "overrides": ov_map,
+            }
+            draft_path = self._write_draft_store(store)
+            self.group_cams[group] = cleaned_cams
+            self.group_overrides[group] = ov_map
+            self.group_counts = self._compute_group_counts()
+            return {
+                "ok": True,
+                "group": group,
+                "draft_path": str(draft_path) if draft_path else "",
+                "saved_at": saved_at,
+                "group_counts": self.group_counts,
+                **self._draft_meta_for_group(group),
+            }
+
+    def discard_draft(self, payload: dict) -> dict:
+        if self.track is None:
+            raise RuntimeError("Discard Saved Draft requires a loaded track.")
+        group = int(payload.get("group") or self.active_group)
+        if group not in (1, 2, 3, 4):
+            raise ValueError(f"Invalid camera group: {group}")
+        with self.lock:
+            store = self._read_draft_store()
+            groups = store.get("groups") or {}
+            groups.pop(str(group), None)
+            self._write_draft_store(store)
+            self.group_cams.pop(group, None)
+            self.group_overrides.pop(group, None)
+            fresh_cams = self._load_group_if_needed(group)
+            self.group_counts = self._compute_group_counts()
+            return {
+                "ok": True,
+                "group": group,
+                "cams": fresh_cams,
+                "overrides": {},
+                "group_counts": self.group_counts,
+                **self._draft_meta_for_group(group),
             }
 
     def get_group_cameras(self, group: int) -> dict:
@@ -4184,7 +5568,13 @@ class ViewerSession:
             )
             audit = cam_gen.audit_cam_group(dest_cam, self.track, group, geom=self.geom)
             self.out_cam_path = dest_cam
-            self.group_cams[group] = serialize_placed_cams([asdict(c) for c in placed_list], self.track)
+            fresh_cams = serialize_placed_cams([asdict(c) for c in placed_list], self.track)
+            self.group_cams[group] = fresh_cams
+            self.group_overrides[group] = {}
+            store = self._read_draft_store()
+            if str(group) in (store.get("groups") or {}):
+                store["groups"].pop(str(group), None)
+                self._write_draft_store(store)
             self.group_counts = self._compute_group_counts()
             return {
                 "ok": True,
@@ -4193,7 +5583,59 @@ class ViewerSession:
                 "backup_path": str(backup_path) if backup_path else None,
                 "overrides_path": str(ov_path) if ov_path else None,
                 "audit": audit,
+                "cams": fresh_cams,
+                "group_counts": self.group_counts,
+                **self._draft_meta_for_group(group),
             }
+
+    def resolve_swaps(self, payload: dict) -> dict:
+        from rf2camtool import cam_gen
+
+        if self.track is None:
+            raise RuntimeError("Auto-Resolve Swap Risk requires a loaded track.")
+        group = int(payload.get("group") or self.active_group)
+        raw_cams = payload.get("cameras")
+        if raw_cams is None:
+            raw_cams = self._load_group_if_needed(group)
+        ov_map = payload.get("overrides") or {}
+        target_cameras = {str(name) for name in (payload.get("target_cameras") or []) if name}
+        n = len(self.track.pts)
+
+        anchors: list[dict] = []
+        for cam_idx, r in enumerate(raw_cams):
+            name = str(r["name"])
+            ov = ov_map.get(name, {})
+            if ov.get("delete"):
+                continue
+            base_pos = np.asarray(r["pos"], dtype=np.float64)
+            cam_pos = base_pos + np.array(
+                [float(ov.get("dx", 0.0)), float(ov.get("dy", 0.0)), float(ov.get("dz", 0.0))],
+                dtype=np.float64,
+            )
+            raw_pts = ov.get("activation_points") or r.get("activation_points") or [
+                {"act": r.get("act", [0.0, 0.0, 0.0]), "rad": r.get("rad", 14.0), "act_wp": r.get("act_wp", 0)}
+            ]
+            for pt_idx, pt in enumerate(raw_pts):
+                wp = int(pt.get("act_wp", pt.get("wp_idx", r.get("act_wp", 0)))) % n
+                pos_arr = np.asarray(pt.get("act", pt.get("pos", self.track.pts[wp])), dtype=np.float64)
+                rad = float(pt.get("rad", pt.get("radius", r.get("rad", 14.0))))
+                anchors.append(
+                    {
+                        "cam_idx": cam_idx,
+                        "camera": name,
+                        "point_idx": pt_idx,
+                        "pos": pos_arr,
+                        "radius": max(0.5, rad),
+                        "wp_idx": wp,
+                        "cam_pos": cam_pos,
+                    }
+                )
+        return cam_gen.resolve_activation_swap_risks(
+            self.track,
+            anchors,
+            target_cameras,
+            geom=self.geom,
+        )
 
 
 class _StudioHTTPServer(ThreadingHTTPServer):
@@ -4354,6 +5796,18 @@ def create_viewer_server(
                     return
                 if parsed.path == "/api/apply":
                     res = active_session.apply(body)
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/save-draft":
+                    res = active_session.save_draft(body)
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/discard-draft":
+                    res = active_session.discard_draft(body)
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/resolve-swaps":
+                    res = active_session.resolve_swaps(body)
                     self._send_json(res)
                     return
                 if parsed.path == "/api/shutdown":

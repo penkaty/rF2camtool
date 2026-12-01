@@ -4,8 +4,17 @@ All notable changes to `rF2camtool` are documented in this file. The project rem
 
 ## [Unreleased]
 
+### Added
+- **3D Signed-Distance Swap-Risk Detection & Pulsing Alerts:** Both `audit_cam_group` and the live studio emulate `dist_3D - ActivationRadius` across `left`, `center`, and `right` road lines with a `2.0 m` near-tie margin. Conflicting activation points (`swap`, `near-swap`, `shadowed`) pulse red (`~500 ms` in/out) in 2D and 3D, display `SWAP` badges, a `Swap Risk` sidebar filter, and Inspector peer warnings.
+- **Chronological Auto-Resolve Swap Risk:** Added `resolve_activation_swap_risks()` and `POST /api/resolve-swaps` (plus offline JS fallback) to tune `ActivationRadius` and slide `ActivationLocation` chronologically with soft GMT line-of-sight preference, automatically expanding to directly conflicting peers when needed. Available in both the Inspector warning box and Bulk Inspector.
+- **Save Studio Edits Drafts & Studio-Wide Undo/Redo:** Added `POST /api/save-draft` and `POST /api/discard-draft` persisting per-track, per-group drafts in `cache/<slug>/studio_edits.json` (auto-restored on reopen and cleared on `Apply & Save .CAM`, never touching `.mas`), plus per-group 80-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) and `Ctrl+S` save shortcuts.
+- **Live 2D/3D Camera Sync & 2D Camera Dragging:** Removed the redundant `Queue Override` button; Inspector edits and 2D camera drags now update the 2D map, `#selMetrics`, and 3D viewfinder (including nearby peer cameras/activation rings) immediately.
+
 ### Changed
 - **Nearest-Activation-Point Handoffs:** Generated camera segments now switch at route-distance midpoints between adjacent activation points. Existing `.CAM` files retain repeated activation pairs, and the audit reports oversized activation-radius warnings without overriding manually chosen values.
+
+### Fixed
+- **Live Terrain-Following 2D Drag Height:** Tracked `_live_ground_y` with in-flight `/api/ground` request coalescing during 2D camera drags, updating camera Y continuously in the 3D viewfinder and eliminating hill-to-valley elevation compounding.
 
 ### Added
 - **Activation-Point Studio Editing:** Select and edit each activation point's AIW waypoint and radius in the Inspector, drag points to snap to AIW waypoints on the 2D map, and resize their radii by dragging the displayed rings.

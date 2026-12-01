@@ -19,6 +19,8 @@ from rf2camtool import gmt as rf2_gmt
 from rf2camtool import tracks as rf2_tracks
 
 DEFAULT_SPACING_M = 240.0
+RF2_MAX_TRACKING_CAMS = 512
+SWAP_NEAR_MARGIN_M = 2.0
 
 
 @dataclass
@@ -527,6 +529,503 @@ def compute_nonlocal_clearance(
     far_max = np.maximum(track.width[mask, 2], track.width[mask, 3])
     half_w = np.minimum(far_max, road_max + 2.5)
     return float(np.min(d_center - half_w))
+
+
+def compute_track_edge_offsets(track: AIWTrack) -> np.ndarray:
+    """Return (N, 4) horizontal XZ offsets [dlx, dlz, drx, drz] for left and right audit lines."""
+    w_l = np.maximum(0.5, track.width[:, 0] - 0.5)
+    w_r = np.maximum(0.5, track.width[:, 1] - 0.5)
+    return np.column_stack(
+        [
+            track.lat_left[:, 0] * w_l,
+            track.lat_left[:, 2] * w_l,
+            -track.lat_left[:, 0] * w_r,
+            -track.lat_left[:, 2] * w_r,
+        ]
+    )
+
+
+def analyze_activation_swap_risks(
+    track: AIWTrack,
+    anchors: list[dict],
+    near_margin_m: float = SWAP_NEAR_MARGIN_M,
+) -> dict:
+    """Emulate rF2 signed-distance camera switching (dist_3D - ActivationRadius) across 3 lines.
+
+    Flags activation points involved in multi-camera swaps, out-of-order reversals,
+    near-ties within ``near_margin_m``, or complete shadowing by another camera.
+    """
+    n = len(track.pts)
+    if n == 0 or len(anchors) < 2:
+        return {
+            "swap_risk_point_count": 0,
+            "swap_risk_camera_count": 0,
+            "swap_risk_cameras": [],
+            "swap_risk_details": [],
+            "all_details": [],
+        }
+
+    sorted_anchors = sorted(
+        anchors,
+        key=lambda a: (
+            float(track.s[int(a["wp_idx"]) % n]),
+            int(a["cam_idx"]),
+            int(a["point_idx"]),
+        ),
+    )
+    if len({int(a["cam_idx"]) for a in sorted_anchors}) < 2:
+        return {
+            "swap_risk_point_count": 0,
+            "swap_risk_camera_count": 0,
+            "swap_risk_cameras": [],
+            "swap_risk_details": [],
+            "all_details": [],
+        }
+
+    m = len(sorted_anchors)
+    act_pos = np.asarray([a["pos"] for a in sorted_anchors], dtype=np.float64)
+    act_rad = np.asarray([float(a["radius"]) for a in sorted_anchors], dtype=np.float64)
+    act_cam = np.asarray([int(a["cam_idx"]) for a in sorted_anchors], dtype=np.int32)
+    act_wp = np.asarray([int(a["wp_idx"]) % n for a in sorted_anchors], dtype=np.int32)
+    act_name = [str(a["camera"]) for a in sorted_anchors]
+
+    offsets = compute_track_edge_offsets(track)
+    left_pts = track.pts.copy()
+    left_pts[:, 0] += offsets[:, 0]
+    left_pts[:, 2] += offsets[:, 1]
+    right_pts = track.pts.copy()
+    right_pts[:, 0] += offsets[:, 2]
+    right_pts[:, 2] += offsets[:, 3]
+    lines = {
+        "left": left_pts,
+        "center": track.pts,
+        "right": right_pts,
+    }
+
+    reasons_by_idx: list[set[str]] = [set() for _ in range(m)]
+    peers_by_idx: list[set[str]] = [set() for _ in range(m)]
+    lines_by_idx: list[set[str]] = [set() for _ in range(m)]
+
+    def _flag(idx: int, reason: str, lname: str, peer_idx: int | None = None) -> None:
+        reasons_by_idx[idx].add(reason)
+        lines_by_idx[idx].add(lname)
+        if peer_idx is not None and act_cam[peer_idx] != act_cam[idx]:
+            peers_by_idx[idx].add(act_name[peer_idx])
+
+    batch_size = max(1, min(n, 2_000_000 // max(1, m)))
+    for lname, traj in lines.items():
+        winner = np.empty(n, dtype=np.int32)
+        near_mask = np.empty((n, m), dtype=bool)
+        for start in range(0, n, batch_size):
+            end = min(n, start + batch_size)
+            diff = traj[start:end, None, :] - act_pos[None, :, :]
+            scores_b = np.linalg.norm(diff, axis=2) - act_rad[None, :]
+            win_b = np.argmin(scores_b, axis=1).astype(np.int32)
+            best_b = scores_b[np.arange(end - start), win_b]
+            winner[start:end] = win_b
+            near_mask[start:end] = scores_b <= (best_b[:, None] + near_margin_m)
+
+        winner_cam = act_cam[winner]
+
+        # 1. Shadowed / skipped activation points
+        win_counts = np.bincount(winner, minlength=m)
+        for a_idx in range(m):
+            if win_counts[a_idx] == 0:
+                w_home = int(act_wp[a_idx])
+                w_win = int(winner[w_home])
+                if act_cam[w_win] != act_cam[a_idx]:
+                    _flag(a_idx, "shadowed", lname, w_win)
+
+        # 2. Exact multi-swap / out-of-order reversal across cyclic same-camera runs
+        runs: list[dict] = []
+        for wi in range(n):
+            a_win = int(winner[wi])
+            c_win = int(act_cam[a_win])
+            if not runs or runs[-1]["cam_idx"] != c_win:
+                runs.append(
+                    {
+                        "cam_idx": c_win,
+                        "start_wp": wi,
+                        "end_wp": wi,
+                        "first_anchor": a_win,
+                        "last_anchor": a_win,
+                        "anchors": {a_win},
+                    }
+                )
+            else:
+                runs[-1]["end_wp"] = wi
+                runs[-1]["last_anchor"] = a_win
+                runs[-1]["anchors"].add(a_win)
+
+        if len(runs) >= 2 and runs[0]["cam_idx"] == runs[-1]["cam_idx"]:
+            runs[0] = {
+                "cam_idx": runs[0]["cam_idx"],
+                "start_wp": runs[-1]["start_wp"],
+                "end_wp": runs[0]["end_wp"],
+                "first_anchor": runs[-1]["first_anchor"],
+                "last_anchor": runs[0]["last_anchor"],
+                "anchors": runs[-1]["anchors"] | runs[0]["anchors"],
+            }
+            runs.pop()
+
+        if len(runs) >= 3:
+            if m == 2:
+                _flag(0, "swap", lname, 1)
+                _flag(1, "swap", lname, 0)
+            elif m >= 3:
+                n_runs = len(runs)
+                for t in range(n_runs):
+                    u = runs[t]["last_anchor"]
+                    v = runs[(t + 1) % n_runs]["first_anchor"]
+                    if act_cam[u] != act_cam[v] and ((v - u + m) % m) > (m * 0.5):
+                        _flag(u, "swap", lname, v)
+                        _flag(v, "swap", lname, u)
+
+                runs_for_anchor: list[list[int]] = [[] for _ in range(m)]
+                for t, run in enumerate(runs):
+                    for a_idx in run["anchors"]:
+                        runs_for_anchor[a_idx].append(t)
+
+                for a_idx, r_idxs in enumerate(runs_for_anchor):
+                    if len(r_idxs) < 2:
+                        continue
+                    s_home = float(track.s[act_wp[a_idx]])
+                    best_t = min(
+                        r_idxs,
+                        key=lambda t: min(
+                            float(cyclic_ds(float(track.s[runs[t]["start_wp"]]), s_home, track.total_len)),
+                            float(cyclic_ds(float(track.s[runs[t]["end_wp"]]), s_home, track.total_len)),
+                        ),
+                    )
+                    for t in r_idxs:
+                        if t == best_t:
+                            continue
+                        prev_a = runs[(t - 1) % n_runs]["last_anchor"]
+                        next_a = runs[(t + 1) % n_runs]["first_anchor"]
+                        _flag(a_idx, "swap", lname, prev_a)
+                        _flag(a_idx, "swap", lname, next_a)
+                        _flag(prev_a, "swap", lname, a_idx)
+                        _flag(next_a, "swap", lname, a_idx)
+
+        # 3. Near-swap within near_margin_m (merging gaps won only by the same camera)
+        if near_margin_m > 0.0:
+            for a_idx in range(m):
+                near_wps = np.where(near_mask[:, a_idx])[0]
+                if len(near_wps) == 0 or len(near_wps) == n:
+                    continue
+                a_cam = int(act_cam[a_idx])
+                intervals: list[list[int]] = [[int(near_wps[0])]]
+                for w_raw in near_wps[1:]:
+                    w = int(w_raw)
+                    w_prev = intervals[-1][-1]
+                    if w == w_prev + 1 or bool(np.all(winner_cam[w_prev + 1 : w] == a_cam)):
+                        intervals[-1].append(w)
+                    else:
+                        intervals.append([w])
+
+                if len(intervals) >= 2:
+                    first_w = intervals[0][0]
+                    last_w = intervals[-1][-1]
+                    tail_ok = last_w == n - 1 or bool(np.all(winner_cam[last_w + 1 : n] == a_cam))
+                    head_ok = first_w == 0 or bool(np.all(winner_cam[0:first_w] == a_cam))
+                    if tail_ok and head_ok:
+                        intervals[0] = intervals[-1] + intervals[0]
+                        intervals.pop()
+
+                if len(intervals) >= 2:
+                    w_home = int(act_wp[a_idx])
+                    s_home = float(track.s[w_home])
+                    home_iv = 0
+                    best_iv_dist = float("inf")
+                    for iv_i, iv in enumerate(intervals):
+                        iv_arr = np.asarray(iv, dtype=np.int32)
+                        if w_home in iv:
+                            home_iv = iv_i
+                            break
+                        d_iv = float(np.min(cyclic_ds(track.s[iv_arr], s_home, track.total_len)))
+                        if d_iv < best_iv_dist:
+                            best_iv_dist = d_iv
+                            home_iv = iv_i
+
+                    for iv_i, iv in enumerate(intervals):
+                        if iv_i == home_iv:
+                            continue
+                        _flag(a_idx, "near-swap", lname)
+                        for w in iv:
+                            b_idx = int(winner[w])
+                            if act_cam[b_idx] != a_cam:
+                                _flag(a_idx, "near-swap", lname, b_idx)
+                                _flag(b_idx, "near-swap", lname, a_idx)
+
+    details: list[dict] = []
+    flagged_cameras: list[str] = []
+    seen_cams: set[str] = set()
+    for a_idx, anchor in enumerate(sorted_anchors):
+        if not reasons_by_idx[a_idx]:
+            continue
+        cname = str(anchor["camera"])
+        if cname not in seen_cams:
+            seen_cams.add(cname)
+            flagged_cameras.append(cname)
+        details.append(
+            {
+                "camera": cname,
+                "point": int(anchor["point_idx"]) + 1,
+                "reasons": sorted(reasons_by_idx[a_idx]),
+                "peers": sorted(peers_by_idx[a_idx]),
+                "lines": sorted(lines_by_idx[a_idx]),
+            }
+        )
+
+    return {
+        "swap_risk_point_count": len(details),
+        "swap_risk_camera_count": len(flagged_cameras),
+        "swap_risk_cameras": flagged_cameras[:20],
+        "swap_risk_details": details[:20],
+        "all_details": details,
+    }
+
+
+def resolve_activation_swap_risks(
+    track: AIWTrack,
+    anchors: list[dict],
+    target_cameras: set[str],
+    geom: rf2_gmt.SpatialTrackGeometry | None = None,
+    near_margin_m: float = SWAP_NEAR_MARGIN_M,
+) -> dict:
+    """Chronologically tune ActivationLocation (act_wp) and ActivationRadius to resolve swap risks.
+
+    Tries adjusting only ``target_cameras`` first; if conflicts remain, expands the local solve
+    to directly conflicting peer cameras. Never moves camera positions.
+    """
+    n = len(track.pts)
+    if n == 0 or len(anchors) < 2 or not target_cameras:
+        return {
+            "ok": True,
+            "resolved": True,
+            "expanded_to_peers": False,
+            "adjusted_cameras": [],
+            "remaining_conflicts": 0,
+            "updates": [],
+        }
+
+    base = []
+    for a in anchors:
+        wp = int(a["wp_idx"]) % n
+        base.append(
+            {
+                **a,
+                "wp_idx": wp,
+                "pos": np.asarray(a["pos"], dtype=np.float64).copy(),
+                "radius": float(a["radius"]),
+                "orig_wp": wp,
+                "orig_rad": float(a["radius"]),
+            }
+        )
+
+    init_res = analyze_activation_swap_risks(track, base, near_margin_m=near_margin_m)
+    init_target_cnt = sum(1 for d in init_res["all_details"] if d["camera"] in target_cameras)
+    if init_target_cnt == 0:
+        return {
+            "ok": True,
+            "resolved": True,
+            "expanded_to_peers": False,
+            "adjusted_cameras": [],
+            "remaining_conflicts": 0,
+            "updates": [],
+        }
+
+    def _safe_radius_at(wp_idx: int, pos: np.ndarray, cam_idx: int, cur_anchors: list[dict]) -> float:
+        r_floor = max(4.0, min(max(float(track.width[wp_idx, 0]), float(track.width[wp_idx, 1])) + 1.5, 10.0))
+        d_other = compute_nonlocal_clearance(pos, wp_idx, track, local_arc_guard=35.0)
+        peer_dists = [
+            float(np.linalg.norm(other["pos"] - pos))
+            for other in cur_anchors
+            if int(other["cam_idx"]) != cam_idx
+        ]
+        d_peer = min(peer_dists) if peer_dists else 999.0
+        tight_cap = min(14.0, d_other - 4.0, 0.5 * d_peer - 3.0)
+        if tight_cap < 4.0:
+            return 4.0
+        return float(min(14.0, max(r_floor, tight_cap) if tight_cap >= r_floor else tight_cap))
+
+    def _eval_state(cur_anchors: list[dict], focus_cams: set[str]) -> tuple[int, int, dict]:
+        res = analyze_activation_swap_risks(track, cur_anchors, near_margin_m=near_margin_m)
+        focus_cnt = sum(1 for d in res["all_details"] if d["camera"] in focus_cams)
+        return focus_cnt, int(res["swap_risk_point_count"]), res
+
+    def _run_local_solve(movable_cams: set[str]) -> tuple[int, int, list[dict], dict]:
+        cur = [{**a, "pos": a["pos"].copy()} for a in base]
+        focus_cams = target_cameras | movable_cams
+        best_focus, best_total, best_res = _eval_state(cur, focus_cams)
+
+        # Pass 1: safe radius-only tuning
+        r_cand = [{**a, "pos": a["pos"].copy()} for a in cur]
+        for a in r_cand:
+            if a["camera"] in movable_cams:
+                a["radius"] = _safe_radius_at(a["wp_idx"], a["pos"], int(a["cam_idx"]), r_cand)
+        f1, t1, res1 = _eval_state(r_cand, focus_cams)
+        if (f1, t1) <= (best_focus, best_total):
+            cur, best_focus, best_total, best_res = r_cand, f1, t1, res1
+            if best_focus == 0:
+                return best_focus, best_total, cur, best_res
+
+        # Pass 2: chronological coordinate descent on (wp_idx, radius)
+        wp_step = max(1, int(round(10.0 / max(1.0, track.wp_step_m))))
+        for _rnd in range(3):
+            if best_focus == 0:
+                break
+            changed = False
+            order = sorted(
+                range(len(cur)),
+                key=lambda idx: (
+                    float(track.s[cur[idx]["wp_idx"]]),
+                    int(cur[idx]["cam_idx"]),
+                    int(cur[idx]["point_idx"]),
+                ),
+            )
+            m_len = len(order)
+            for pos_i, idx in enumerate(order):
+                a = cur[idx]
+                if a["camera"] not in movable_cams:
+                    continue
+                prev_a = cur[order[(pos_i - 1) % m_len]]
+                next_a = cur[order[(pos_i + 1) % m_len]]
+                cur_s = float(track.s[a["wp_idx"]])
+                prev_s = float(track.s[prev_a["wp_idx"]])
+                next_s = float(track.s[next_a["wp_idx"]])
+                gap_bwd = (cur_s - prev_s) % track.total_len
+                gap_fwd = (next_s - cur_s) % track.total_len
+                if gap_bwd <= 1e-6:
+                    gap_bwd = track.total_len * 0.5
+                if gap_fwd <= 1e-6:
+                    gap_fwd = track.total_len * 0.5
+                guard_bwd = min(20.0, 0.25 * gap_bwd)
+                guard_fwd = min(20.0, 0.25 * gap_fwd)
+                max_bwd = max(0.0, min(140.0, gap_bwd - guard_bwd))
+                max_fwd = max(0.0, min(140.0, gap_fwd - guard_fwd))
+
+                max_bwd_wps = int(max_bwd / max(1.0, track.wp_step_m))
+                max_fwd_wps = int(max_fwd / max(1.0, track.wp_step_m))
+                cand_wps_set = {a["wp_idx"]}
+                for rel in range(-max_bwd_wps, max_fwd_wps + 1, wp_step):
+                    cand_wps_set.add((a["wp_idx"] + rel) % n)
+                cand_wps = sorted(cand_wps_set)
+
+                los_flags: dict[int, bool] = {}
+                if geom is not None and a.get("cam_pos") is not None and cand_wps:
+                    cam_p = np.asarray(a["cam_pos"], dtype=np.float32)
+                    tgts = track.pts[cand_wps].astype(np.float32) + np.array([0.0, 0.90, 0.0], dtype=np.float32)
+                    vis_arr = geom.batch_los_visible(cam_p, tgts)
+                    for wi, ok_v in zip(cand_wps, vis_arr):
+                        los_flags[wi] = bool(ok_v)
+
+                orig_wp = a["orig_wp"]
+                orig_s = float(track.s[orig_wp])
+                orig_rad = a["orig_rad"]
+                cam_p64 = np.asarray(a.get("cam_pos", a["pos"]), dtype=np.float64)
+
+                saved_wp = a["wp_idx"]
+                saved_pos = a["pos"].copy()
+                saved_rad = a["radius"]
+
+                cur_los_ok = los_flags.get(saved_wp, True)
+                cur_shift = float(cyclic_ds(float(track.s[saved_wp]), orig_s, track.total_len))
+                cur_cam_d = float(np.linalg.norm(saved_pos - cam_p64))
+                best_cand_key = (
+                    best_focus,
+                    best_total,
+                    0 if cur_los_ok else 1,
+                    cur_shift + 0.25 * cur_cam_d + 0.5 * abs(saved_rad - orig_rad),
+                )
+                best_choice = (saved_wp, saved_rad)
+
+                for wp_c in cand_wps:
+                    pos_c = track.pts[wp_c]
+                    r_safe = _safe_radius_at(wp_c, pos_c, int(a["cam_idx"]), cur)
+                    rad_opts = []
+                    for r_opt in (saved_rad, r_safe, 8.0, 12.0):
+                        r_val = round(float(max(4.0, min(14.0, r_opt))), 2)
+                        if r_val not in rad_opts:
+                            rad_opts.append(r_val)
+                    los_ok = los_flags.get(wp_c, True)
+                    r_shift = float(cyclic_ds(float(track.s[wp_c]), orig_s, track.total_len))
+                    c_dist = float(np.linalg.norm(pos_c - cam_p64))
+                    for rad_c in rad_opts:
+                        a["wp_idx"] = wp_c
+                        a["pos"] = pos_c
+                        a["radius"] = rad_c
+                        f_c, t_c, _ = _eval_state(cur, focus_cams)
+                        cand_key = (
+                            f_c,
+                            t_c,
+                            0 if los_ok else 1,
+                            r_shift + 0.25 * c_dist + 0.5 * abs(rad_c - orig_rad),
+                        )
+                        if cand_key < best_cand_key:
+                            best_cand_key = cand_key
+                            best_choice = (wp_c, rad_c)
+
+                if best_choice != (saved_wp, saved_rad):
+                    a["wp_idx"] = best_choice[0]
+                    a["pos"] = track.pts[best_choice[0]].copy()
+                    a["radius"] = best_choice[1]
+                    best_focus, best_total, best_res = _eval_state(cur, focus_cams)
+                    changed = True
+                else:
+                    a["wp_idx"] = saved_wp
+                    a["pos"] = saved_pos
+                    a["radius"] = saved_rad
+
+            if not changed:
+                break
+        return best_focus, best_total, cur, best_res
+
+    f_sel, t_sel, cur_sel, res_sel = _run_local_solve(set(target_cameras))
+    rem_sel = sum(1 for d in res_sel["all_details"] if d["camera"] in target_cameras)
+    chosen_cur = cur_sel
+    chosen_res = res_sel
+    expanded_to_peers = False
+
+    if rem_sel > 0:
+        direct_peers: set[str] = set()
+        for det in list(init_res["all_details"]) + list(res_sel["all_details"]):
+            if det["camera"] in target_cameras:
+                direct_peers.update(det.get("peers") or [])
+            elif any(p in target_cameras for p in (det.get("peers") or [])):
+                direct_peers.add(det["camera"])
+        if direct_peers - target_cameras:
+            expanded_set = target_cameras | direct_peers
+            f_exp, t_exp, cur_exp, res_exp = _run_local_solve(expanded_set)
+            rem_exp = sum(1 for d in res_exp["all_details"] if d["camera"] in target_cameras)
+            if (rem_exp, f_exp, t_exp) < (rem_sel, f_sel, t_sel):
+                chosen_cur = cur_exp
+                chosen_res = res_exp
+                expanded_to_peers = True
+
+    updates: list[dict] = []
+    for a in chosen_cur:
+        if a["wp_idx"] != a["orig_wp"] or abs(a["radius"] - a["orig_rad"]) > 1e-3:
+            p = track.pts[a["wp_idx"]]
+            updates.append(
+                {
+                    "camera": str(a["camera"]),
+                    "point_idx": int(a["point_idx"]),
+                    "act_wp": int(a["wp_idx"]),
+                    "act": [round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)],
+                    "rad": round(float(a["radius"]), 2),
+                }
+            )
+    adjusted_cameras = sorted({u["camera"] for u in updates})
+    remaining = sum(1 for d in chosen_res["all_details"] if d["camera"] in target_cameras)
+    return {
+        "ok": True,
+        "resolved": remaining == 0,
+        "expanded_to_peers": expanded_to_peers,
+        "adjusted_cameras": adjusted_cameras,
+        "remaining_conflicts": int(remaining),
+        "updates": updates,
+    }
 
 
 def parse_existing_cam_blocks(cam_path: Path) -> tuple[str, list[tuple[str, str, str]]]:
@@ -3006,6 +3505,7 @@ def write_cam_file(
     target_bit = 1 << (target_group - 1)
     new_names = {c.name for c in new_cams}
     kept_blocks: list[str] = []
+    kept_meta: list[tuple[str, str]] = []
     remapped_count = 0
 
     for ctype, cname, full in blocks:
@@ -3020,6 +3520,7 @@ def write_cam_file(
             full = re.sub(r"Groups=15\b", f"Groups={new_gv if target_group != 2 else 1}", full)
             remapped_count += 1
         kept_blocks.append(full.strip())
+        kept_meta.append((ctype, cname))
 
     out_cam_path.parent.mkdir(parents=True, exist_ok=True)
     new_texts = [format_cam_block(c) for c in new_cams]
@@ -3028,12 +3529,32 @@ def write_cam_file(
     if all_text.count("{") != all_text.count("}"):
         raise ValueError("Brace mismatch in generated .cam output!")
 
+    tracking_total = 0
+    static_total = 0
+    first_ignored_name: str | None = None
+    for ctype, cname in kept_meta + [(c.cam_type, c.name) for c in new_cams]:
+        if ctype == "TrackingCam":
+            tracking_total += 1
+            if tracking_total > RF2_MAX_TRACKING_CAMS and first_ignored_name is None:
+                first_ignored_name = cname
+        elif ctype == "StaticCam":
+            static_total += 1
+
     out_cam_path.write_text(all_text, encoding="latin-1")
     print(
         f"[rf2_cam_gen] Wrote {out_cam_path} | preserved={len(kept_blocks)} "
-        f"(remapped_g15={remapped_count}) | group{target_group}={len(new_texts)}",
+        f"(remapped_g15={remapped_count}) | group{target_group}={len(new_texts)} | "
+        f"tracking_total={tracking_total}/{RF2_MAX_TRACKING_CAMS} | static_total={static_total}",
         flush=True,
     )
+    if tracking_total > RF2_MAX_TRACKING_CAMS:
+        excess = tracking_total - RF2_MAX_TRACKING_CAMS
+        print(
+            f"[rf2_cam_gen] WARNING: total TrackingCam count ({tracking_total}) exceeds rFactor 2's "
+            f"{RF2_MAX_TRACKING_CAMS} limit by {excess}; cameras from {first_ignored_name} onward "
+            f"will be silently ignored at runtime!",
+            flush=True,
+        )
     return backup_written
 
 
@@ -3047,14 +3568,23 @@ def audit_cam_group(
     _, blocks = parse_existing_cam_blocks(cam_path)
     group_mask = 1 << (group_bit - 1)
     cams: list[dict] = []
+    file_tracking_total = 0
+    file_static_total = 0
+    ignored_in_group: list[str] = []
 
     for ctype, cname, body in blocks:
         if ctype == "LocalCam":
             continue
+        if ctype == "TrackingCam":
+            file_tracking_total += 1
+        elif ctype == "StaticCam":
+            file_static_total += 1
         gm = re.search(r"Groups=(\d+)", body)
         gv = int(gm.group(1)) if gm else 0
         if not (gv & group_mask):
             continue
+        if ctype == "TrackingCam" and file_tracking_total > RF2_MAX_TRACKING_CAMS:
+            ignored_in_group.append(cname)
         pm = re.search(r"Position=\(([^)]+)\)", body)
         f1m = re.search(r"Flags1=\((\d+)\)", body)
         fovm = re.search(r"Fov=\(([^)]+)\)", body)
@@ -3197,6 +3727,19 @@ def audit_cam_group(
                 if not bool(geom.batch_los_visible(c["pos"].astype(np.float32), tgt)[0]):
                     occluded_acts += 1
 
+    swap_anchors = [
+        {
+            "cam_idx": cam_idx,
+            "camera": cams[cam_idx]["name"],
+            "point_idx": point_idx,
+            "pos": act_p,
+            "radius": radius,
+            "wp_idx": wp_idx,
+        }
+        for cam_idx, act_p, radius, wp_idx, point_idx in all_points
+    ]
+    swap_risk = analyze_activation_swap_risks(track, swap_anchors)
+
     flags_dist = {str(k): sum(1 for c in cams if c["flags1"] == k) for k in sorted({c["flags1"] for c in cams})}
     types_dist = {k: sum(1 for c in cams if c["type"] == k) for k in sorted({c["type"] for c in cams})}
     autozoom_cnt = sum(1 for c in cams if (c["flags1"] & 1) != 0)
@@ -3216,9 +3759,18 @@ def audit_cam_group(
         "overlapping_wps_center": overlap_wps,
         "activation_radius_warnings": radius_warnings[:20],
         "activation_radius_warning_count": len(radius_warnings),
+        "swap_risk_point_count": swap_risk["swap_risk_point_count"],
+        "swap_risk_camera_count": swap_risk["swap_risk_camera_count"],
+        "swap_risk_cameras": swap_risk["swap_risk_cameras"],
+        "swap_risk_details": swap_risk["swap_risk_details"],
         "occluded_at_activation": occluded_acts,
         "dy_road_median": round(float(np.median(dy_roads)), 2) if dy_roads else None,
         "dy_ground_median": round(float(np.median(dy_grounds)), 2) if dy_grounds else None,
+        "file_tracking_cams_total": file_tracking_total,
+        "file_static_cams_total": file_static_total,
+        "file_tracking_limit": RF2_MAX_TRACKING_CAMS,
+        "tracking_cams_over_limit": len(ignored_in_group),
+        "ignored_tracking_cams": ignored_in_group[:10],
         "lines": line_stats,
     }
 

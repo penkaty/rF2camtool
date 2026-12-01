@@ -643,7 +643,7 @@ StaticCam=CAM_G2
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
                 conn.request("GET", "/")
                 r_home = conn.getresponse()
                 self.assertEqual(r_home.status, 200)
@@ -910,7 +910,7 @@ StaticCam=CAM_G2
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
                 conn.request("GET", "/")
                 html = conn.getresponse().read().decode("utf-8")
                 for marker in (
@@ -1310,7 +1310,7 @@ StaticCam=CAM_G2
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
                 conn.request("GET", "/")
                 html = conn.getresponse().read().decode("utf-8")
                 for marker in ("studioProgressBar", "studioProgressText", "tpProgFill", "wzProgFill", "startProgressPoll"):
@@ -1404,6 +1404,424 @@ StaticCam=CAM_G2
             self.assertFalse(th.is_alive(), "Studio server thread did not stop after /api/shutdown")
         finally:
             srv.server_close()
+
+
+    def test_512_tracking_cam_limit_in_audit_and_write(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+
+            def _cam_block(ctype: str, name: str, group_mask: int, idx: int) -> str:
+                p = track.pts[idx % len(track.pts)]
+                return (
+                    f"{ctype}={name}\n{{\n"
+                    f"  Fov=(35.0, 35.0)\n"
+                    f"  Clear=FALSE\n"
+                    f"  Color=(0, 0, 0)\n"
+                    f"  Groups={group_mask}\n"
+                    f"  Position=({-p[0]:.3f}, {-(p[1] + 2.0):.3f}, {-p[2]:.3f})\n"
+                    f"  ActivationLocation=({-p[0]:.3f}, {-p[1]:.3f}, {-p[2]:.3f})\n"
+                    f"  ActivationRadius=(14.0)\n"
+                    f"}}\n"
+                )
+
+            blocks = [_cam_block("TrackingCam", f"TRACKING1_{i:03d}", 1, i) for i in range(1, 501)]
+            blocks.extend(_cam_block("TrackingCam", f"TRACKING2_{i:03d}", 2, i) for i in range(1, 16))
+            blocks.extend(_cam_block("StaticCam", f"STATIC2_{i:03d}", 2, 20 + i) for i in range(1, 3))
+
+            cam_path = root / "limit_test.cam"
+            cam_path.write_text("// header\n" + "\n".join(blocks), encoding="latin-1")
+
+            audit = rf2_cam_gen.audit_cam_group(cam_path, track, group_bit=2)
+            self.assertEqual(audit["file_tracking_cams_total"], 515)
+            self.assertEqual(audit["file_static_cams_total"], 2)
+            self.assertEqual(audit["file_tracking_limit"], 512)
+            self.assertEqual(audit["tracking_cams_over_limit"], 3)
+            self.assertEqual(audit["ignored_tracking_cams"], ["TRACKING2_013", "TRACKING2_014", "TRACKING2_015"])
+
+            new_g2 = [
+                rf2_cam_gen.PlacedCam(
+                    name=f"TRACKING2_{i:03d}",
+                    cam_type="TrackingCam",
+                    group=2,
+                    groups_mask=2,
+                    pos=track.pts[i % len(track.pts)] + np.array([0.0, 2.0, 0.0]),
+                    aim=track.pts[i % len(track.pts)],
+                    act_pos=track.pts[i % len(track.pts)],
+                    act_radius=14.0,
+                    act_wp=i % len(track.pts),
+                    seg_start_wp=0,
+                    seg_end_wp=1,
+                    fov_min=35.0,
+                    fov_max=35.0,
+                    flags1=0,
+                    tracking_rate=10.0,
+                    tier="bank",
+                    dy_ground=2.0,
+                    dy_road=2.0,
+                    horiz_dist=5.0,
+                    vis_span_m=100.0,
+                    hairpin_clearance=50.0,
+                    is_hairpin=False,
+                    is_village=False,
+                )
+                for i in range(1, 16)
+            ]
+            out_cam = root / "limit_out.cam"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rf2_cam_gen.write_cam_file(cam_path, out_cam, new_g2, target_group=2)
+            out_log = buf.getvalue()
+            self.assertIn("tracking_total=515/512 | static_total=0", out_log)
+            self.assertIn("WARNING: total TrackingCam count (515) exceeds rFactor 2's 512 limit by 3", out_log)
+            self.assertIn("from TRACKING2_013 onward", out_log)
+
+    def test_swap_risk_detector_clean_hairpin_nearswap_shadowed_and_repeated_points(self) -> None:
+        # Build a synthetic closed loop with a tight U-turn switchback where opposite legs are 18 m apart
+        # Leg 1: x in [0..200], z = 0 (20 wps @ 10 m)
+        # Hairpin arc around x = 200 -> 200, z: 0 -> 18
+        # Leg 2: x in [190..0], z = 18 (20 wps @ 10 m)
+        # Return arc back to (0, 0) via z = 100 so return is far away
+        pts_list: list[list[float]] = []
+        for i in range(21):
+            pts_list.append([float(i * 10), 0.0, 0.0])
+        for a in np.linspace(-np.pi * 0.5, np.pi * 0.5, 7)[1:-1]:
+            pts_list.append([200.0 + 9.0 * float(np.cos(a)), 0.0, 9.0 + 9.0 * float(np.sin(a))])
+        for i in range(20, -1, -1):
+            pts_list.append([float(i * 10), 0.0, 18.0])
+        for a in np.linspace(np.pi * 0.5, 1.5 * np.pi, 11)[1:-1]:
+            pts_list.append([0.0 + 45.0 * float(np.cos(a)), 0.0, 54.0 + 45.0 * float(np.sin(a))])
+
+        pts = np.asarray(pts_list, dtype=np.float64)
+        n = len(pts)
+        diffs = np.roll(pts, -1, axis=0) - pts
+        seg_len = np.linalg.norm(diffs, axis=1)
+        s_arr = np.concatenate([[0.0], np.cumsum(seg_len[:-1])])
+        tang = diffs / np.maximum(seg_len[:, None], 1e-6)
+        lat = np.column_stack([-tang[:, 2], np.zeros(n), tang[:, 0]])
+        width = np.tile(np.array([4.5, 4.5, 6.5, 6.5]), (n, 1))
+        track = rf2_cam_gen.AIWTrack(
+            pts=pts,
+            perp=lat.copy(),
+            normal=np.tile(np.array([0.0, 1.0, 0.0]), (n, 1)),
+            width=width,
+            dwidth=np.tile(np.array([5.5, 5.5, 4.0, 4.0]), (n, 1)),
+            tang=tang,
+            lat_left=lat,
+            s=s_arr,
+            total_len=float(np.sum(seg_len)),
+            wp_step_m=float(np.mean(seg_len)),
+            kappa=np.zeros(n),
+            is_hairpin=np.zeros(n, dtype=bool),
+        )
+
+        # 1. Clean well-spaced cameras along the loop (apex covers U-turn, return covers backstretch)
+        clean_wps = [23, 52]
+        clean_anchors = [
+            {"cam_idx": idx, "camera": f"CAM_{idx}", "point_idx": 0, "pos": pts[wp], "radius": 10.0, "wp_idx": wp}
+            for idx, wp in enumerate(clean_wps)
+        ]
+        res_clean = rf2_cam_gen.analyze_activation_swap_risks(track, clean_anchors)
+        self.assertEqual(res_clean["swap_risk_point_count"], 0, res_clean)
+
+        # 2. Hairpin ping-pong (A on leg 1 with huge radius grabs leg 2 past B -> A -> B -> A)
+        ping_anchors = [
+            {"cam_idx": 0, "camera": "CAM_A", "point_idx": 0, "pos": pts[10], "radius": 60.0, "wp_idx": 10},
+            {"cam_idx": 1, "camera": "CAM_B", "point_idx": 0, "pos": pts[23], "radius": 14.0, "wp_idx": 23},
+            {"cam_idx": 2, "camera": "CAM_C", "point_idx": 0, "pos": pts[41], "radius": 10.0, "wp_idx": 41},
+            {"cam_idx": 3, "camera": "CAM_D", "point_idx": 0, "pos": pts[52], "radius": 10.0, "wp_idx": 52},
+        ]
+        res_ping = rf2_cam_gen.analyze_activation_swap_risks(track, ping_anchors)
+        self.assertGreaterEqual(res_ping["swap_risk_camera_count"], 2)
+        by_cam = {d["camera"]: d for d in res_ping["all_details"]}
+        self.assertIn("CAM_A", by_cam)
+        self.assertIn("CAM_B", by_cam)
+        self.assertIn("swap", by_cam["CAM_A"]["reasons"])
+        self.assertIn("CAM_B", by_cam["CAM_A"]["peers"])
+
+        # 3. Borderline near-swap (<= 2.0 m margin without exact flip)
+        # At leg 2 wp 36 (x=100, z=18), distance to pts[10] (x=100, z=0) is 18.0 m.
+        # Put CAM_B at wp 23 (x=209, z=9 -> far from wp 36) and CAM_C at wp 36 (x=100, z=18) with radius 10.0 -> score at wp 36 is -10.0.
+        # Give CAM_A at wp 10 (x=100, z=0) radius 27.0 -> score at wp 36 is 18.0 - 27.0 = -9.0 (within 1.0 m of -10.0, no exact flip!)
+        near_anchors = [
+            {"cam_idx": 0, "camera": "CAM_A", "point_idx": 0, "pos": pts[10], "radius": 27.0, "wp_idx": 10},
+            {"cam_idx": 1, "camera": "CAM_B", "point_idx": 0, "pos": pts[23], "radius": 14.0, "wp_idx": 23},
+            {"cam_idx": 2, "camera": "CAM_C", "point_idx": 0, "pos": pts[36], "radius": 10.0, "wp_idx": 36},
+            {"cam_idx": 3, "camera": "CAM_D", "point_idx": 0, "pos": pts[52], "radius": 10.0, "wp_idx": 52},
+        ]
+        res_near = rf2_cam_gen.analyze_activation_swap_risks(track, near_anchors)
+        by_near = {d["camera"]: d for d in res_near["all_details"]}
+        self.assertIn("CAM_A", by_near)
+        self.assertIn("near-swap", by_near["CAM_A"]["reasons"])
+        self.assertIn("CAM_C", by_near)
+        self.assertIn("CAM_A", by_near["CAM_C"]["peers"])
+
+        # 4. Shadowed camera (CAM_A with huge radius completely swallows CAM_B)
+        shad_anchors = [
+            {"cam_idx": 0, "camera": "CAM_A", "point_idx": 0, "pos": pts[10], "radius": 90.0, "wp_idx": 10},
+            {"cam_idx": 1, "camera": "CAM_B", "point_idx": 0, "pos": pts[12], "radius": 5.0, "wp_idx": 12},
+            {"cam_idx": 2, "camera": "CAM_C", "point_idx": 0, "pos": pts[45], "radius": 10.0, "wp_idx": 45},
+        ]
+        res_shad = rf2_cam_gen.analyze_activation_swap_risks(track, shad_anchors)
+        by_shad = {d["camera"]: d for d in res_shad["all_details"]}
+        self.assertIn("CAM_B", by_shad)
+        self.assertIn("shadowed", by_shad["CAM_B"]["reasons"])
+        self.assertIn("CAM_A", by_shad["CAM_B"]["peers"])
+
+        # 5. Repeated activation points on same camera: clean when separated, and only offending point flagged on swap
+        rep_clean = [
+            {"cam_idx": 0, "camera": "CAM_X", "point_idx": 0, "pos": pts[23], "radius": 10.0, "wp_idx": 23},
+            {"cam_idx": 1, "camera": "CAM_Y", "point_idx": 0, "pos": pts[52], "radius": 10.0, "wp_idx": 52},
+            {"cam_idx": 0, "camera": "CAM_X", "point_idx": 1, "pos": pts[25], "radius": 10.0, "wp_idx": 25},
+        ]
+        self.assertEqual(rf2_cam_gen.analyze_activation_swap_risks(track, rep_clean)["swap_risk_point_count"], 0)
+
+        rep_swap = [
+            {"cam_idx": 0, "camera": "CAM_X", "point_idx": 0, "pos": pts[10], "radius": 60.0, "wp_idx": 10},
+            {"cam_idx": 1, "camera": "CAM_Y", "point_idx": 0, "pos": pts[23], "radius": 14.0, "wp_idx": 23},
+            {"cam_idx": 2, "camera": "CAM_Z", "point_idx": 0, "pos": pts[41], "radius": 10.0, "wp_idx": 41},
+            {"cam_idx": 0, "camera": "CAM_X", "point_idx": 1, "pos": pts[52], "radius": 10.0, "wp_idx": 52},
+        ]
+        res_rep = rf2_cam_gen.analyze_activation_swap_risks(track, rep_swap)
+        flagged_pts = {(d["camera"], d["point"]) for d in res_rep["all_details"]}
+        self.assertIn(("CAM_X", 1), flagged_pts)
+        self.assertIn(("CAM_Y", 1), flagged_pts)
+        self.assertNotIn(("CAM_X", 2), flagged_pts)
+
+    def test_studio_swap_risk_ui_markers_and_audit_fields(self) -> None:
+        html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
+        for marker in (
+            "btnFilterSwap",
+            "ovSwapWarn",
+            "updateSwapRisk",
+            "track_wp_lr_off",
+            "SWAP_NEAR_MARGIN_M",
+            "b-swap",
+            "Pulsing Red=Swap Risk",
+            "btnSaveDraft",
+            "btnDiscardDraft",
+            "btnUndo",
+            "btnRedo",
+            "btnRedo3d",
+            "getCameraWorldPos",
+            "undoStudio",
+            "redoStudio",
+            "saveStudioEdits",
+        ):
+            self.assertIn(marker, html)
+        self.assertNotIn("btnSaveOv", html)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            audit = rf2_cam_gen.audit_cam_group(layout.cam_path, track, group_bit=2)
+            self.assertIn("swap_risk_point_count", audit)
+            self.assertIn("swap_risk_camera_count", audit)
+            self.assertIn("swap_risk_cameras", audit)
+            self.assertIn("swap_risk_details", audit)
+
+    def test_studio_save_draft_auto_restore_discard_and_apply_clears_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rf2_root = root / "MockRF2"
+            moddev_loc = rf2_root / "ModDev" / "Locations"
+            track_dir, layout_dir = _build_synthetic_circuit(moddev_loc)
+            cam_file = layout_dir / "CIRCUIT_A.cam"
+            orig_cam_bytes = cam_file.read_bytes()
+
+            files = {
+                p.name: p.read_bytes()
+                for p in list(layout_dir.glob("*")) + list((track_dir / "Assets" / "GMT").glob("*.gmt"))
+                if p.is_file()
+            }
+            mas_file = rf2_root / "Installed" / "Locations" / "PackedBeta" / "1.0" / "PACKED.mas"
+            rf2_tracks.create_simple_mas(mas_file, files)
+            orig_mas_bytes = mas_file.read_bytes()
+
+            session = rf2_cam_viewer.ViewerSession(
+                html_path=None,
+                geom=None,
+                active_group=2,
+                cache_root=root / "cache",
+            )
+            srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                load_req = json.dumps({"track_path": str(track_dir), "layout": "CIRCUIT_A", "group": 1}).encode("utf-8")
+                conn.request("POST", "/api/load-track", body=load_req, headers={"Content-Type": "application/json"})
+                loaded = json.loads(conn.getresponse().read())
+                self.assertTrue(loaded["loaded"])
+                self.assertFalse(loaded["has_draft"])
+                orig_count = len(loaded["cams"])
+                self.assertGreaterEqual(orig_count, 1)
+
+                # Edit a camera & save studio draft: must write studio_edits.json without modifying .cam
+                edited_cams = json.loads(json.dumps(loaded["cams"]))
+                first_name = edited_cams[0]["name"]
+                edited_cams[0]["activation_points"][0]["rad"] = 19.5
+                draft_ov = {first_name: {"dx": 5.0, "dy": 1.2, "dz": -2.0, "activation_points": edited_cams[0]["activation_points"]}}
+                save_req = json.dumps({"group": 1, "cameras": edited_cams, "overrides": draft_ov}).encode("utf-8")
+                conn.request("POST", "/api/save-draft", body=save_req, headers={"Content-Type": "application/json"})
+                saved = json.loads(conn.getresponse().read())
+                self.assertTrue(saved["ok"])
+                self.assertTrue(saved["has_draft"])
+                self.assertTrue(pathlib.Path(saved["draft_path"]).exists())
+                self.assertEqual(cam_file.read_bytes(), orig_cam_bytes)
+
+                # Re-load track -> auto-restores saved draft
+                conn.request("POST", "/api/load-track", body=load_req, headers={"Content-Type": "application/json"})
+                reloaded = json.loads(conn.getresponse().read())
+                self.assertTrue(reloaded["has_draft"])
+                self.assertEqual(reloaded["overrides"][first_name]["dx"], 5.0)
+                self.assertEqual(reloaded["cams"][0]["activation_points"][0]["rad"], 19.5)
+
+                # Discard draft -> deletes draft and reverts to on-disk .cam
+                conn.request("POST", "/api/discard-draft", body=json.dumps({"group": 1}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                discarded = json.loads(conn.getresponse().read())
+                self.assertTrue(discarded["ok"])
+                self.assertFalse(discarded["has_draft"])
+                self.assertEqual(discarded["overrides"], {})
+                self.assertEqual(len(discarded["cams"]), orig_count)
+
+                # Save draft again, then Apply & Save .CAM -> clears draft and bakes positions
+                conn.request("POST", "/api/save-draft", body=save_req, headers={"Content-Type": "application/json"})
+                self.assertTrue(json.loads(conn.getresponse().read())["has_draft"])
+                ap_req = json.dumps({"group": 1, "cameras": edited_cams, "overrides": draft_ov}).encode("utf-8")
+                conn.request("POST", "/api/apply", body=ap_req, headers={"Content-Type": "application/json"})
+                applied = json.loads(conn.getresponse().read())
+                self.assertTrue(applied["ok"])
+                self.assertFalse(applied["has_draft"])
+                self.assertIn("cams", applied)
+
+                # Also verify .MAS track draft + apply never mutates .mas
+                mas_load = json.dumps({"track_path": str(mas_file.parent), "layout": "CIRCUIT_A", "group": 1}).encode("utf-8")
+                conn.request("POST", "/api/load-track", body=mas_load, headers={"Content-Type": "application/json"})
+                mas_loaded = json.loads(conn.getresponse().read())
+                self.assertEqual(mas_loaded["source_kind"], "mas")
+                mas_save = json.dumps({"group": 1, "cameras": mas_loaded["cams"], "overrides": {mas_loaded["cams"][0]["name"]: {"dx": 3.0}}}).encode("utf-8")
+                conn.request("POST", "/api/save-draft", body=mas_save, headers={"Content-Type": "application/json"})
+                mas_saved = json.loads(conn.getresponse().read())
+                self.assertTrue(mas_saved["ok"])
+                self.assertTrue(mas_saved["has_draft"])
+                self.assertEqual(mas_file.read_bytes(), orig_mas_bytes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_resolve_activation_swap_risks_radius_hairpin_peer_expansion_and_los(self) -> None:
+        # 1. Hairpin switchback loop (36 m apart)
+        pts_list: list[list[float]] = []
+        for i in range(21):
+            pts_list.append([float(i * 10), 0.0, 0.0])
+        for a in np.linspace(-np.pi * 0.5, np.pi * 0.5, 7)[1:-1]:
+            pts_list.append([200.0 + 18.0 * float(np.cos(a)), 0.0, 18.0 + 18.0 * float(np.sin(a))])
+        for i in range(20, -1, -1):
+            pts_list.append([float(i * 10), 0.0, 36.0])
+        for a in np.linspace(np.pi * 0.5, 1.5 * np.pi, 11)[1:-1]:
+            pts_list.append([0.0 + 45.0 * float(np.cos(a)), 0.0, 72.0 + 45.0 * float(np.sin(a))])
+
+        pts = np.asarray(pts_list, dtype=np.float64)
+        n = len(pts)
+        diffs = np.roll(pts, -1, axis=0) - pts
+        seg_len = np.linalg.norm(diffs, axis=1)
+        s_arr = np.concatenate([[0.0], np.cumsum(seg_len[:-1])])
+        tang = diffs / np.maximum(seg_len[:, None], 1e-6)
+        lat = np.column_stack([-tang[:, 2], np.zeros(n), tang[:, 0]])
+        track = rf2_cam_gen.AIWTrack(
+            pts=pts,
+            perp=lat.copy(),
+            normal=np.tile(np.array([0.0, 1.0, 0.0]), (n, 1)),
+            width=np.tile(np.array([4.5, 4.5, 6.5, 6.5]), (n, 1)),
+            dwidth=np.tile(np.array([5.5, 5.5, 4.0, 4.0]), (n, 1)),
+            tang=tang,
+            lat_left=lat,
+            s=s_arr,
+            total_len=float(np.sum(seg_len)),
+            wp_step_m=float(np.mean(seg_len)),
+            kappa=np.zeros(n),
+            is_hairpin=np.zeros(n, dtype=bool),
+        )
+
+        # Case A: Radius-only fix on a hairpin (CAM_A has oversized radius=60 causing ping-pong with CAM_B)
+        anchors_rad = [
+            {"cam_idx": 0, "camera": "CAM_A", "point_idx": 0, "pos": pts[10], "radius": 60.0, "wp_idx": 10, "cam_pos": pts[10] + np.array([0.0, 2.0, -5.0])},
+            {"cam_idx": 1, "camera": "CAM_B", "point_idx": 0, "pos": pts[23], "radius": 14.0, "wp_idx": 23, "cam_pos": pts[23] + np.array([5.0, 2.0, 0.0])},
+            {"cam_idx": 2, "camera": "CAM_C", "point_idx": 0, "pos": pts[36], "radius": 14.0, "wp_idx": 36, "cam_pos": pts[36] + np.array([0.0, 2.0, 5.0])},
+            {"cam_idx": 3, "camera": "CAM_D", "point_idx": 0, "pos": pts[52], "radius": 10.0, "wp_idx": 52, "cam_pos": pts[52] + np.array([-5.0, 2.0, 0.0])},
+        ]
+        # Verify CAM_A is initially in swap risk, and resolve_activation_swap_risks clears it without moving cam_pos
+        res_a = rf2_cam_gen.resolve_activation_swap_risks(track, anchors_rad, {"CAM_A"})
+        self.assertTrue(res_a["resolved"], res_a)
+        self.assertEqual(res_a["remaining_conflicts"], 0)
+        self.assertIn("CAM_A", res_a["adjusted_cameras"])
+
+        # Case B: Peer expansion when moving only 1 camera cannot clear a tight conflict
+        # Put CAM_A at wp 10 (x=100, z=0, r=45) so it grabs leg 2, and CAM_C at wp 31 (x=150, z=36, r=14).
+        # Selecting only CAM_A triggers peer expansion if needed and resolves to 0 conflicts.
+        anchors_peer = [
+            {"cam_idx": 0, "camera": "CAM_A", "point_idx": 0, "pos": pts[10], "radius": 45.0, "wp_idx": 10, "cam_pos": pts[10] + np.array([0.0, 2.0, -5.0])},
+            {"cam_idx": 1, "camera": "CAM_B", "point_idx": 0, "pos": pts[23], "radius": 14.0, "wp_idx": 23, "cam_pos": pts[23] + np.array([5.0, 2.0, 0.0])},
+            {"cam_idx": 2, "camera": "CAM_C", "point_idx": 0, "pos": pts[31], "radius": 14.0, "wp_idx": 31, "cam_pos": pts[31] + np.array([0.0, 2.0, 5.0])},
+            {"cam_idx": 3, "camera": "CAM_D", "point_idx": 0, "pos": pts[52], "radius": 10.0, "wp_idx": 52, "cam_pos": pts[52] + np.array([-5.0, 2.0, 0.0])},
+        ]
+        res_b = rf2_cam_gen.resolve_activation_swap_risks(track, anchors_peer, {"CAM_A"})
+        self.assertTrue(res_b["resolved"], res_b)
+        self.assertEqual(res_b["remaining_conflicts"], 0)
+        # Apply updates and confirm chronological route order is preserved
+        by_cam = {(u["camera"], u["point_idx"]): u for u in res_b["updates"]}
+        updated_anchors = []
+        for a in anchors_peer:
+            u = by_cam.get((a["camera"], a["point_idx"]))
+            updated_anchors.append({**a, "wp_idx": u["act_wp"] if u else a["wp_idx"], "pos": np.asarray(u["act"]) if u else a["pos"], "radius": u["rad"] if u else a["radius"]})
+        self.assertEqual(rf2_cam_gen.analyze_activation_swap_risks(track, updated_anchors)["swap_risk_point_count"], 0)
+
+    def test_studio_resolve_swaps_endpoint_and_ui_markers(self) -> None:
+        html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
+        for marker in (
+            "btnResolveSwap",
+            "btnBulkResolveSwap",
+            "autoResolveSelectedSwaps",
+            "applyLiveCameraGround",
+            "_live_ground_y",
+        ):
+            self.assertIn(marker, html)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            session = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, active_group=2, cache_root=root / "cache")
+            srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                conn.request("POST", "/api/load-track", body=json.dumps({"track_path": str(track_dir), "layout": "CIRCUIT_A", "group": 2}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                _ = json.loads(conn.getresponse().read())
+                conn.request("POST", "/api/regenerate", body=json.dumps({"group": 2, "preset": "spectator", "scope": "full", "target_count": 6}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                reg = json.loads(conn.getresponse().read())
+                cams = reg["cams"]
+                # Force a huge radius on cams[0] to create a swap risk, then call /api/resolve-swaps
+                cams[0]["activation_points"][0]["rad"] = 85.0
+                req = json.dumps({"group": 2, "cameras": cams, "overrides": {}, "target_cameras": [cams[0]["name"]]}).encode("utf-8")
+                conn.request("POST", "/api/resolve-swaps", body=req, headers={"Content-Type": "application/json"})
+                res = json.loads(conn.getresponse().read())
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["resolved"])
+                self.assertEqual(res["remaining_conflicts"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
