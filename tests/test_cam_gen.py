@@ -2513,7 +2513,7 @@ sandbox.globalThis = sandbox;
 
 (async () => {
   vm.runInNewContext(
-    jsCode + "\nglobalThis.__state = () => ({ ACTIVE_GROUP, cams, overrides, historyByGroup, draftMeta, hasAnyUnsavedEdits: hasAnyUnsavedEdits() });",
+    jsCode + "\nglobalThis.__state = () => ({ ACTIVE_GROUP, cams, overrides, studioHistory, draftMeta, hasAnyUnsavedEdits: hasAnyUnsavedEdits() });",
     sandbox
   );
 
@@ -2938,6 +2938,1023 @@ sandbox.globalThis = sandbox;
                 text=True,
             )
             self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+
+    def test_studio_js_wasd_smooth_and_idle_undo(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available for studio WASD test")
+        track_pts = [[float(i * 10), 0.0, 0.0] for i in range(40)]
+        cam = {
+            "idx": 0, "name": "CAM_1", "type": "TrackingCam", "groups_mask": 3,
+            "pos": [0.0, 5.0, -15.0], "aim": [0.0, 0.85, 0.0],
+            "act": [0.0, 0.0, 0.0], "rad": 14.0, "act_wp": 0,
+            "seg_s": 0, "seg_e": 10, "km": 0.0, "fov": 40.0, "fov_min": 40.0,
+            "min_fov": 5.0, "max_zoom": 0.1, "clip_far": 10000.0, "flags1": 0,
+            "tr_rate": 18.0, "mov_rate": 0.0, "tier": "spectator", "dy_g": 5.0,
+            "dy_r": 5.0, "h_dist": 15.0, "vis_m": 100.0, "hp_clr": 99.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "anchors": [], "ctrl_pts": [],
+            "activation_points": [{"act": [0.0, 0.0, 0.0], "rad": 14.0, "act_wp": 0, "seg_s": 0, "seg_e": 10, "span_m": 100.0}],
+        }
+        cam2 = {
+            "idx": 1, "name": "CAM_2", "type": "TrackingCam", "groups_mask": 1,
+            "pos": [50.0, 5.0, -15.0], "aim": [50.0, 0.85, 0.0],
+            "act": [50.0, 0.0, 0.0], "rad": 14.0, "act_wp": 5,
+            "seg_s": 5, "seg_e": 15, "km": 0.05, "fov": 40.0, "fov_min": 40.0,
+            "min_fov": 5.0, "max_zoom": 0.1, "clip_far": 10000.0, "flags1": 0,
+            "tr_rate": 18.0, "mov_rate": 0.0, "tier": "spectator", "dy_g": 5.0,
+            "dy_r": 5.0, "h_dist": 15.0, "vis_m": 100.0, "hp_clr": 99.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "anchors": [], "ctrl_pts": [],
+            "activation_points": [{"act": [50.0, 0.0, 0.0], "rad": 14.0, "act_wp": 5, "seg_s": 5, "seg_e": 15, "span_m": 100.0}],
+        }
+        payload = {
+            "loaded": True, "display_name": "Test", "slug": "test", "source_kind": "loose",
+            "track_len_m": 400.0, "track_len_exact_m": 400.0, "wp_step_m": 10.0,
+            "n_wp": 40, "step": 1, "active_group": 1,
+            "group_counts": {"1": 2, "2": 1, "3": 0, "4": 0},
+            "track_xyz": track_pts, "track_wp_xyz": track_pts,
+            "track_wp_lr_off": [[0, 0, 0, 0, 0, 0]] * 40,
+            "track_s": [float(i * 10) for i in range(40)], "track_hp": [0] * 40,
+            "sectors": [], "g1_xz": [], "crowd_xz": [],
+            "cams": [cam, cam2], "overrides": {},
+            "groups": {
+                "1": {"cams": [cam, cam2], "overrides": {}},
+                "2": {"cams": [dict(cam, idx=0)], "overrides": {}},
+                "3": {"cams": [], "overrides": {}},
+                "4": {"cams": [], "overrides": {}},
+            },
+        }
+        html = rf2_cam_viewer.render_studio_html(payload)
+        m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        js_code = m.group(1)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, extra = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, ...extra });
+    },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+const grpChks = [1, 2, 3, 4].map(g => { const b = makeEl("gc" + g); b.dataset = { g: String(g) }; return b; });
+const bulkGrpChks = [1, 2, 3, 4].map(g => { const b = makeEl("bgc" + g); b.dataset = { g: String(g) }; return b; });
+const winListeners = {};
+const timers = new Map();
+let nextTimerId = 1;
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, Promise, Error,
+  Float32Array, Uint8Array, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timers.delete(id); },
+  setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: () => 1, performance: { now: () => 0 },
+  URL: { createObjectURL: () => "blob:mock" }, Blob: function Blob() {},
+  alert: () => {}, confirm: () => true,
+  location: { protocol: "http:" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  document: {
+    hidden: false, fullscreenElement: null, activeElement: null,
+    body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+    getElementById: (id) => (byId[id] || (byId[id] = makeEl(id))),
+    querySelectorAll: (sel) => {
+      if (sel === ".gbtn") return gbtns;
+      if (sel === ".grp-chk") return grpChks;
+      if (sel === ".bulk-grp-chk") return bulkGrpChks;
+      return [];
+    },
+    querySelector: () => null, addEventListener: () => {},
+  },
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+sandbox.globalThis = sandbox;
+
+(async () => {
+  let drawCount = 0;
+  vm.runInNewContext(
+    jsCode + `
+    const __origDraw = draw;
+    draw = function(now) { globalThis.__drawCount++; return __origDraw(now); };
+    globalThis.__drawCount = 0;
+    globalThis.__keysDown = keysDown;
+    globalThis.__setLastFrameT = t => { lastFrameT = t; };
+    globalThis.__wasdState = () => ({ overrides, groupOverrides, studioHistory, pending3dEdit, cams });
+    `,
+    sandbox
+  );
+
+  // Focus glPeek & enable swap-risk + activation overlays to confirm no per-frame 2D draw() leak during flight
+  byId.chkAct.checked = true;
+  byId.chkG1.checked = true;
+  sandbox.document.activeElement = byId.glPeek;
+  const initHistLen = sandbox.__wasdState().studioHistory.stack.length;
+  sandbox.__keysDown.add("ControlLeft");
+  sandbox.__keysDown.add("KeyW");
+  drawCount = sandbox.__drawCount;
+  sandbox.__setLastFrameT(1000);
+  for (let i = 1; i <= 10; i++) {
+    sandbox.freeCamTick(1000 + i * 4);
+  }
+  const mid = sandbox.__wasdState();
+  // Exact float accumulation in pending3dEdit: 10 * 0.004 * 1.6 = 0.064m
+  assert.ok(mid.pending3dEdit, "Expected pending3dEdit to be active");
+  assert.ok(Math.abs(mid.pending3dEdit.dz - 0.064) < 1e-6, "Expected 0.064, got " + mid.pending3dEdit.dz);
+  // Zero overrides mutations, zero Undo snapshots, zero timers, zero 2D draws during flight
+  assert.strictEqual(mid.overrides.CAM_1, undefined);
+  assert.strictEqual(mid.studioHistory.stack.length, initHistLen);
+  assert.ok(!Array.from(timers.values()).some(t => t.ms >= 1000), "Unexpected WASD idle Undo timer");
+  assert.strictEqual(sandbox.__drawCount - drawCount, 0);
+  assert.strictEqual(byId.peekPendingBar.style.display, "flex");
+
+  // Simultaneous 3D mouse-look drag + wheel FOV during flight must NOT rubberband pending3dEdit.dz or push Undo
+  byId.glPeek.dispatch("mousedown", { button: 0, clientX: 100, clientY: 100 });
+  for (const fn of (winListeners.mousemove || [])) fn({ clientX: 130, clientY: 95 });
+  for (const fn of (winListeners.mouseup || [])) fn({});
+  byId.glPeek.dispatch("wheel", { deltaY: -120 });
+  const afterLookWheel = sandbox.__wasdState();
+  assert.ok(Math.abs(afterLookWheel.pending3dEdit.dz - 0.064) < 1e-6, "Mouse-look/wheel rubberbanded dz!");
+  assert.strictEqual(afterLookWheel.pending3dEdit.dirtyAim, true);
+  assert.strictEqual(afterLookWheel.pending3dEdit.dirtyFov, true);
+  assert.ok(afterLookWheel.pending3dEdit.fov < 40.0);
+  assert.strictEqual(afterLookWheel.studioHistory.stack.length, initHistLen);
+
+  // Car scrub/playback uses pending3dEdit live without discarding it
+  byId.carScrub.value = "50";
+  byId.carScrub.dispatch("input");
+  const eyeLive = sandbox.computeEyeAndTarget(afterLookWheel.cams[0]);
+  assert.ok(Math.abs((eyeLive.eyeW[2] - (-15.0)) - 0.064) < 1e-6);
+  assert.ok(sandbox.hasPending3dEdit());
+
+  // Green Apply button commits position, aim, FOV to overrides + shared groups, draws 2D map, and pushes 1 Undo step
+  const drawsBeforeApply = sandbox.__drawCount;
+  byId.btnApply3d.dispatch("click");
+  const afterApply = sandbox.__wasdState();
+  assert.strictEqual(afterApply.pending3dEdit, null);
+  assert.strictEqual(byId.peekPendingBar.style.display, "none");
+  assert.strictEqual(afterApply.studioHistory.stack.length, initHistLen + 1);
+  assert.ok(Math.abs(afterApply.overrides.CAM_1.dz - 0.06) < 1e-6);
+  assert.ok(Math.abs(afterApply.groupOverrides["2"].CAM_1.dz - 0.06) < 1e-6);
+  assert.ok(afterApply.overrides.CAM_1.fov < 40.0);
+  assert.ok((sandbox.__drawCount - drawsBeforeApply) >= 1);
+
+  // Undo while pending3dEdit is active discards only the unapplied preview without popping committed Undo history
+  sandbox.__setLastFrameT(2000);
+  sandbox.freeCamTick(2020);
+  assert.ok(sandbox.hasPending3dEdit());
+  sandbox.undoStudio();
+  const afterUndoPreview = sandbox.__wasdState();
+  assert.strictEqual(afterUndoPreview.pending3dEdit, null);
+  assert.strictEqual(afterUndoPreview.studioHistory.index, initHistLen);
+
+  // Switching to another camera discards unapplied preview without modifying CAM_1 overrides
+  sandbox.__keysDown.add("KeyW");
+  sandbox.__setLastFrameT(3000);
+  sandbox.freeCamTick(3020);
+  assert.ok(sandbox.hasPending3dEdit());
+  sandbox.selectCam(1, false);
+  const afterSwitch = sandbox.__wasdState();
+  assert.strictEqual(afterSwitch.pending3dEdit, null);
+  assert.ok(Math.abs(afterSwitch.overrides.CAM_1.dz - 0.06) < 1e-6);
+  sandbox.__keysDown.clear();
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            js_file = td_path / "studio_wasd.js"
+            harness_file = td_path / "harness_wasd.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            chk = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = subprocess.run([node_exe, str(harness_file), str(js_file), json.dumps(ids)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+
+    def test_studio_js_share_groups_sync_and_unified_undo(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available for studio share-groups test")
+        track_pts = [[float(i * 10), 0.0, 0.0] for i in range(40)]
+        g1_cam = {
+            "idx": 0, "name": "CAM_SHARED", "type": "TrackingCam", "groups_mask": 1,
+            "pos": [10.0, 5.0, -15.0], "aim": [10.0, 0.85, 0.0],
+            "act": [10.0, 0.0, 0.0], "rad": 14.0, "act_wp": 1,
+            "seg_s": 0, "seg_e": 10, "km": 0.01, "fov": 40.0, "fov_min": 40.0,
+            "min_fov": 5.0, "max_zoom": 0.1, "clip_far": 10000.0, "flags1": 0,
+            "tr_rate": 18.0, "mov_rate": 0.0, "tier": "spectator", "dy_g": 5.0,
+            "dy_r": 5.0, "h_dist": 15.0, "vis_m": 100.0, "hp_clr": 99.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "anchors": [], "ctrl_pts": [],
+            "activation_points": [{"act": [10.0, 0.0, 0.0], "rad": 14.0, "act_wp": 1, "seg_s": 0, "seg_e": 10, "span_m": 100.0}],
+        }
+        g2_cam = {
+            **g1_cam, "name": "CAM_G2_ONLY", "groups_mask": 2, "act_wp": 5, "act": [50.0, 0.0, 0.0],
+            "activation_points": [{"act": [50.0, 0.0, 0.0], "rad": 14.0, "act_wp": 5, "seg_s": 3, "seg_e": 15, "span_m": 100.0}],
+        }
+        payload = {
+            "loaded": True, "display_name": "Test", "slug": "test", "source_kind": "loose",
+            "track_len_m": 400.0, "track_len_exact_m": 400.0, "wp_step_m": 10.0,
+            "n_wp": 40, "step": 1, "active_group": 1,
+            "group_counts": {"1": 1, "2": 1, "3": 0, "4": 0},
+            "track_xyz": track_pts, "track_wp_xyz": track_pts,
+            "track_wp_lr_off": [[0, 0, 0, 0, 0, 0]] * 40,
+            "track_s": [float(i * 10) for i in range(40)], "track_hp": [0] * 40,
+            "sectors": [], "g1_xz": [], "crowd_xz": [],
+            "cams": [g1_cam], "overrides": {},
+            "groups": {
+                "1": {"cams": [g1_cam], "overrides": {}},
+                "2": {"cams": [g2_cam], "overrides": {}},
+                "3": {"cams": [], "overrides": {}},
+                "4": {"cams": [], "overrides": {}},
+            },
+        }
+        html = rf2_cam_viewer.render_studio_html(payload)
+        m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        js_code = m.group(1)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, extra = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, ...extra });
+    },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+const grpChks = [1, 2, 3, 4].map(g => { const b = makeEl("gc" + g); b.dataset = { g: String(g) }; return b; });
+const bulkGrpChks = [1, 2, 3, 4].map(g => { const b = makeEl("bgc" + g); b.dataset = { g: String(g) }; return b; });
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, Promise, Error,
+  Float32Array, Uint8Array, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: () => 1, performance: { now: () => 0 },
+  URL: { createObjectURL: () => "blob:mock" }, Blob: function Blob() {},
+  alert: () => {}, confirm: () => true,
+  location: { protocol: "http:" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  document: {
+    hidden: false, fullscreenElement: null, activeElement: null,
+    body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+    getElementById: (id) => (byId[id] || (byId[id] = makeEl(id))),
+    querySelectorAll: (sel) => {
+      if (sel === ".gbtn") return gbtns;
+      if (sel === ".grp-chk") return grpChks;
+      if (sel === ".bulk-grp-chk") return bulkGrpChks;
+      return [];
+    },
+    querySelector: () => null, addEventListener: () => {},
+  },
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.devicePixelRatio = 1;
+sandbox.addEventListener = () => {};
+sandbox.globalThis = sandbox;
+
+(async () => {
+  vm.runInNewContext(
+    jsCode + "\nglobalThis.__sg = () => ({ ACTIVE_GROUP, cams, overrides, groupCams, groupOverrides, GROUP_COUNTS, selectedIdx });",
+    sandbox
+  );
+
+  // 1. Share CAM_SHARED from G1 into G2
+  grpChks[1].checked = true;
+  grpChks[1].dispatch("change");
+  let st = sandbox.__sg();
+  assert.strictEqual(st.GROUP_COUNTS["2"], 2);
+  assert.ok(st.groupCams["2"].some(c => c.name === "CAM_SHARED"));
+
+  // 2. Switch to G2, select CAM_SHARED, edit position (dx=12.5) & activation point (act_wp=20, rad=22)
+  await gbtns[1].dispatch("click");
+  st = sandbox.__sg();
+  assert.strictEqual(st.ACTIVE_GROUP, 2);
+  const sharedIdxInG2 = st.cams.findIndex(c => c.name === "CAM_SHARED");
+  assert.ok(sharedIdxInG2 >= 0);
+  sandbox.selectCam(sharedIdxInG2, false);
+  byId.ovDx.value = "12.5";
+  byId.ovDx.dispatch("input");
+  byId.ovActWp.value = "20";
+  byId.ovActWp.dispatch("input");
+  byId.ovActRadius.value = "22";
+  byId.ovActRadius.dispatch("input");
+
+  // 3. Switch back to G1 and verify position & activation point synced
+  await gbtns[0].dispatch("click");
+  st = sandbox.__sg();
+  assert.strictEqual(st.ACTIVE_GROUP, 1);
+  assert.strictEqual(st.overrides.CAM_SHARED.dx, 12.5);
+  assert.strictEqual(st.cams[0].act_wp, 20);
+  assert.strictEqual(st.cams[0].rad, 22);
+
+  // 4. Uncheck G1 on CAM_SHARED while viewing G1 -> removed from G1, remains in G2
+  grpChks[0].checked = false;
+  grpChks[0].dispatch("change");
+  st = sandbox.__sg();
+  assert.strictEqual(st.cams.length, 0);
+  assert.strictEqual(st.GROUP_COUNTS["1"], 0);
+  assert.strictEqual(st.groupCams["2"].find(c => c.name === "CAM_SHARED").groups_mask, 2);
+
+  // 5. Unified Undo reverts uncheck across both G1 and G2
+  sandbox.undoStudio();
+  st = sandbox.__sg();
+  assert.strictEqual(st.cams.length, 1);
+  assert.strictEqual(st.cams[0].groups_mask, 3);
+  assert.strictEqual(st.groupCams["2"].find(c => c.name === "CAM_SHARED").groups_mask, 3);
+
+  // 6. Delete shared camera -> marked deleted in both G1 and G2
+  byId.btnDelCam.dispatch("click");
+  st = sandbox.__sg();
+  assert.strictEqual(st.groupOverrides["1"].CAM_SHARED.delete, true);
+  assert.strictEqual(st.groupOverrides["2"].CAM_SHARED.delete, true);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            js_file = td_path / "studio_sg.js"
+            harness_file = td_path / "harness_sg.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            chk = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = subprocess.run([node_exe, str(harness_file), str(js_file), json.dumps(ids)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+
+    def test_viewer_session_share_groups_persistence_and_regen(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            moddev_loc = td_path / "MockRF2" / "ModDev" / "Locations"
+            track_dir, layout_dir = _build_synthetic_circuit(moddev_loc)
+            cam_path = layout_dir / "CIRCUIT_A.cam"
+            cam_path.write_text(
+                "//[[gMa1.002f (c)2016    ]] [[            ]]\n"
+                "TrackingCam=CAM_SHARED\n{\n"
+                "  Position=(-60.0, -5.0, 100.0)\n"
+                "  Orientation=(0.0, 0.0, 0.0)\n"
+                "  Fov=(40.0, 40.0)\n"
+                "  Clear=FALSE\n  Color=(255, 255, 255)\n"
+                "  ClipPlanes=(0.50, 10000.00)\n"
+                "  Groups=3\n"
+                "  TrackingRate=(18.0)\n  Flags1=(0)\n  Flags2=(1)\n"
+                "  ActivationLocation=(-60.0, 0.0, 100.0)\n  ActivationRadius=(14.0)\n"
+                "}\n",
+                encoding="latin-1",
+            )
+            sess = rf2_cam_viewer.ViewerSession(cache_root=td_path / "cache")
+            sess.load_track(track_dir, layout_filter="CIRCUIT_A", group=1)
+            payload = sess.build_studio_payload()
+            self.assertIn("groups", payload)
+            self.assertEqual(len(payload["groups"]["1"]["cams"]), 1)
+            self.assertEqual(len(payload["groups"]["2"]["cams"]), 1)
+
+            # 1. Share across all 4 groups (Groups=15) and Apply -> must preserve Groups=15 on disk
+            g1_recs = json.loads(json.dumps(payload["groups"]["1"]["cams"]))
+            g1_recs[0]["groups_mask"] = 15
+            sess.apply({
+                "active_group": 1,
+                "groups": {"1": {"cameras": g1_recs, "overrides": {"CAM_SHARED": {"groups_mask": 15}}}},
+            })
+            _, blocks = rf2_cam_gen.parse_existing_cam_blocks(cam_path)
+            shared_blocks = [b for b in blocks if b[1] == "CAM_SHARED"]
+            self.assertEqual(len(shared_blocks), 1)
+            self.assertIn("Groups=15", shared_blocks[0][2])
+
+            # 2. Unshare from G2 (Groups=15 -> Groups=13) and Apply G2 -> bit 2 stripped, block kept
+            g2_cams = [c for c in sess.build_studio_payload()["groups"]["2"]["cams"] if c["name"] != "CAM_SHARED"]
+            sess.apply({"active_group": 2, "groups": {"2": {"cameras": g2_cams, "overrides": {}}}})
+            _, blocks = rf2_cam_gen.parse_existing_cam_blocks(cam_path)
+            shared_blocks = [b for b in blocks if b[1] == "CAM_SHARED"]
+            self.assertEqual(len(shared_blocks), 1)
+            self.assertIn("Groups=13", shared_blocks[0][2])
+
+            # 3. Full Regenerate of G3 unshares CAM_SHARED from G3 while keeping it in G1/G4
+            regen_res = sess.regenerate({"group": 3, "preset": "spectator", "scope": "full", "target_count": 4})
+            g1_after = regen_res["groups"]["1"]["cams"]
+            self.assertEqual(len(g1_after), 1)
+            self.assertEqual(g1_after[0]["groups_mask"] & (1 << 2), 0)
+            self.assertTrue(g1_after[0]["groups_mask"] & 1)
+
+            # 4. Deleting CAM_SHARED across its groups (G1 + G4) and applying removes the .cam block completely
+            payload_now = sess.build_studio_payload()
+            g1_cams_now = payload_now["groups"]["1"]["cams"]
+            g4_cams_now = payload_now["groups"]["4"]["cams"]
+            sess.apply({
+                "active_group": 1,
+                "groups": {
+                    "1": {"cameras": g1_cams_now, "overrides": {"CAM_SHARED": {"delete": True}}},
+                    "4": {"cameras": g4_cams_now, "overrides": {"CAM_SHARED": {"delete": True}}},
+                },
+            })
+            _, blocks = rf2_cam_gen.parse_existing_cam_blocks(cam_path)
+            self.assertEqual([b for b in blocks if b[1] == "CAM_SHARED"], [])
+
+
+    def test_viewport_render_distance_extended(self) -> None:
+        verts = np.array(
+            [
+                # Near ground tri (~10m from origin)
+                [10.0, 0.0, 0.0], [15.0, 0.0, 0.0], [10.0, 0.0, 5.0],
+                # Far ground tri (~1050m from origin)
+                [1050.0, 0.0, 0.0], [1055.0, 0.0, 0.0], [1050.0, 0.0, 5.0],
+                # Beyond +1000m range (~1500m from origin)
+                [1500.0, 0.0, 0.0], [1505.0, 0.0, 0.0], [1500.0, 0.0, 5.0],
+                # Far building tri (~950m, high elevation +220m)
+                [950.0, 220.0, 0.0], [955.0, 220.0, 0.0], [950.0, 220.0, 5.0],
+            ],
+            dtype=np.float32,
+        )
+        tris = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]], dtype=np.int32)
+        g_keys, g_starts, g_counts, g_ids = rf2_gmt._build_spatial_grid(verts, tris, 200.0)
+        geom = rf2_gmt.SpatialTrackGeometry(
+            verts=verts,
+            tris=tris,
+            n_ground_tris=3,
+            crowd_pts=np.empty((0, 3), dtype=np.float32),
+            grid_keys=g_keys,
+            grid_starts=g_starts,
+            grid_counts=g_counts,
+            grid_tri_ids=g_ids,
+            cell_size=200.0,
+        )
+        buf = rf2_cam_viewer.extract_local_gmt_mesh(geom, 0.0, 0.0, 0.0, include_trees=True)
+        op_cnt, tr_cnt = struct.unpack("<2I", buf[:8])
+        # Near ground + far ground (1050m) + far building (950m, +220m Y) included; 1500m excluded
+        self.assertEqual(op_cnt, 3)
+        self.assertEqual(tr_cnt, 0)
+        html_out = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload(1))
+        self.assertIn("3600.0", html_out)
+        self.assertIn("1320 : 1230", html_out)
+        self.assertIn("1260 / (wstep * STEP)", html_out)
+        self.assertIn("1350.0", html_out)
+
+    def test_write_aiw_timing_sectors_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            aiw_path = pathlib.Path(td) / "test_track.AIW"
+            n_main = 30
+            lines = [
+                "[HEADER]",
+                "sector_1_length=100.0000",
+                "sector_2_length=(200.0000)",
+                "[WAYPOINTS]",
+            ]
+            for i in range(n_main):
+                x = float(i * 10)
+                sid = 0 if i < 10 else (1 if i < 20 else 2)
+                lines.extend([
+                    f"wp_pos=({x:.4f},0.0000,0.0000)",
+                    f"wp_perp=(0.0000,0.0000,1.0000)",
+                    f"wp_normal=(0.0000,1.0000,0.0000)",
+                    f"wp_score=({sid},{x:.4f})",
+                    "wp_branchID=(0)",
+                ])
+            # Pit branch waypoint: wp_score must remain untouched
+            lines.extend([
+                "wp_pos=(50.0000,0.0000,15.0000)",
+                "wp_score=(0,99.9999)",
+                "wp_branchID=(1)",
+            ])
+            aiw_path.write_text("\r\n".join(lines) + "\r\n", encoding="latin-1")
+
+            track = rf2_cam_gen.parse_aiw_main_branch(aiw_path)
+            # Invalid order / too short must raise
+            with self.assertRaises(ValueError):
+                rf2_cam_gen.validate_timing_sector_boundaries(track, (5, 5, 20))
+            with self.assertRaises(ValueError):
+                rf2_cam_gen.validate_timing_sector_boundaries(track, (0, 20, 10))
+
+            res = rf2_cam_gen.write_aiw_timing_sectors(aiw_path, track, (2, 12, 24))
+            self.assertTrue(res["ok"])
+            self.assertTrue((pathlib.Path(td) / "test_track.AIW.bak").exists())
+
+            reloaded = rf2_cam_gen.parse_aiw_main_branch(aiw_path)
+            sec = rf2_cam_gen.get_track_timing_sectors(reloaded)
+            self.assertEqual(sec["boundaries_wp"], [2, 12, 24])
+            self.assertAlmostEqual(sec["sectors"][0]["end_lap_m"], 100.0, delta=1.0)
+            self.assertAlmostEqual(sec["sectors"][1]["end_lap_m"], 220.0, delta=1.0)
+            patched_txt = aiw_path.read_text(encoding="latin-1")
+            self.assertIn("wp_score=(0,99.9999)", patched_txt)
+
+    def test_studio_js_timing_sector_snap_and_undo(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available for timing sector JS test")
+        n_wp = 30
+        track_pts = [[float(i * 10), 0.0, 0.0] for i in range(n_wp)]
+        track_s = [float(i * 10) for i in range(n_wp)]
+        init_sectors = {
+            "source": "aiw_wp_score",
+            "sf_wp": 0,
+            "boundaries_wp": [0, 10, 20],
+            "sectors": [
+                {"id": 1, "label": "S1", "start_wp": 0, "end_wp": 10, "start_lap_m": 0.0, "end_lap_m": 100.0, "len_m": 100.0, "frac": 1 / 3},
+                {"id": 2, "label": "S2", "start_wp": 10, "end_wp": 20, "start_lap_m": 100.0, "end_lap_m": 200.0, "len_m": 100.0, "frac": 1 / 3},
+                {"id": 3, "label": "S3", "start_wp": 20, "end_wp": 0, "start_lap_m": 200.0, "end_lap_m": 300.0, "len_m": 100.0, "frac": 1 / 3},
+            ],
+        }
+        payload = {
+            "loaded": True, "display_name": "SectorTest", "slug": "sectortest", "source_kind": "loose",
+            "track_len_m": 300.0, "track_len_exact_m": 300.0, "wp_step_m": 10.0,
+            "n_wp": n_wp, "step": 1, "active_group": 1,
+            "group_counts": {"1": 0, "2": 0, "3": 0, "4": 0},
+            "track_xyz": track_pts, "track_wp_xyz": track_pts,
+            "track_wp_lr_off": [[0, 0, 0, 0, 0, 0]] * n_wp,
+            "track_s": track_s, "track_hp": [0] * n_wp,
+            "sectors": init_sectors, "aiw_sectors": init_sectors, "aiw_path": "/tmp/test.AIW",
+            "g1_xz": [], "crowd_xz": [], "cams": [], "overrides": {},
+            "groups": {"1": {"cams": [], "overrides": {}}, "2": {"cams": [], "overrides": {}}, "3": {"cams": [], "overrides": {}}, "4": {"cams": [], "overrides": {}}},
+        }
+        html = rf2_cam_viewer.render_studio_html(payload)
+        m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        js_code = m.group(1)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+        setLineDash() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+const secBtns = [0, 1, 2].map(i => { const b = makeEl("sec" + i); b.dataset = { secIdx: String(i) }; return b; });
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, DataView, Float32Array,
+  parseFloat, parseInt, isNaN, isFinite,
+  performance: { now: () => 0 },
+  location: { protocol: "http:" },
+  confirm: () => true,
+  requestAnimationFrame: () => 1,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  window: { addEventListener() {}, innerWidth: 1200, innerHeight: 800, location: { protocol: "http:" } },
+  document: {
+    hidden: false, activeElement: null, fullscreenElement: null,
+    getElementById(id) { return byId[id] || (byId[id] = makeEl(id)); },
+    querySelectorAll(sel) {
+      if (sel === ".gbtn") return gbtns;
+      if (sel === ".sec-boundary-btn") return secBtns;
+      return [];
+    },
+    addEventListener() {},
+  },
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(jsCode, sandbox);
+
+// Click near x=250 (WP 25) while editing S2 (must snap to closest valid < S3=20, i.e. WP 19)
+const snappedInvalidRegion = sandbox.findClosestValidSectorWp(250, 0, 1, [0, 10, 20]);
+assert.strictEqual(snappedInvalidRegion, 19);
+
+// Click near x=142 (WP 14) while editing S2
+const snappedMid = sandbox.findClosestValidSectorWp(142, 0, 1, [0, 10, 20]);
+assert.strictEqual(snappedMid, 14);
+assert.strictEqual(sandbox.setTimingSectorBoundary(1, snappedMid, "Move S2 boundary"), true);
+assert.deepStrictEqual(Array.from(sandbox.getSectorBoundariesWp()), [0, 14, 20]);
+assert.ok(byId.lapScrubSectors.innerHTML.includes("0.14km"));
+
+// Undo & Redo
+sandbox.undoStudio();
+assert.deepStrictEqual(Array.from(sandbox.getSectorBoundariesWp()), [0, 10, 20]);
+sandbox.redoStudio();
+assert.deepStrictEqual(Array.from(sandbox.getSectorBoundariesWp()), [0, 14, 20]);
+
+// Reset to AIW
+sandbox.resetTimingSectorsToAiw();
+assert.deepStrictEqual(Array.from(sandbox.getSectorBoundariesWp()), [0, 10, 20]);
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_path = pathlib.Path(td) / "studio_sec.js"
+            h_path = pathlib.Path(td) / "harness.js"
+            js_path.write_text(js_code, encoding="utf-8")
+            h_path.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([node_exe, str(h_path), str(js_path), json.dumps(ids)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_studio_js_delete_activation_point_and_undo(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not installed")
+
+        n_wp = 20
+        step_m = 50.0
+        track_wp_xyz = [[float(i * step_m), 0.0, 0.0] for i in range(n_wp)]
+        track_s = [float(i * step_m) for i in range(n_wp)]
+        cam_multi = {
+            "idx": 0, "name": "CAM_MULTI", "type": "TrackingCam", "group": 1, "groups_mask": 3,
+            "pos": [100.0, 6.0, 14.0], "aim": [100.0, 1.0, 0.0],
+            "act": [100.0, 0.0, 0.0], "rad": 22.0, "act_wp": 2, "seg_s": 0, "seg_e": 5,
+            "activation_points": [
+                {"act": [100.0, 0.0, 0.0], "rad": 22.0, "act_wp": 2, "seg_s": 0, "seg_e": 5, "span_m": 250.0},
+                {"act": [400.0, 0.0, 0.0], "rad": 26.0, "act_wp": 8, "seg_s": 5, "seg_e": 11, "span_m": 300.0},
+                {"act": [700.0, 0.0, 0.0], "rad": 30.0, "act_wp": 14, "seg_s": 11, "seg_e": 16, "span_m": 250.0},
+            ],
+            "km": 0.10, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+            "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+            "dy_g": 2.0, "dy_r": 2.0, "h_dist": 14.0, "vis_m": 250.0, "hp_clr": 50.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+        }
+        cam_single = {
+            "idx": 1, "name": "CAM_SINGLE", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+            "pos": [900.0, 6.0, 14.0], "aim": [900.0, 1.0, 0.0],
+            "act": [900.0, 0.0, 0.0], "rad": 18.0, "act_wp": 18, "seg_s": 16, "seg_e": 19,
+            "activation_points": [
+                {"act": [900.0, 0.0, 0.0], "rad": 18.0, "act_wp": 18, "seg_s": 16, "seg_e": 19, "span_m": 200.0},
+            ],
+            "km": 0.90, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+            "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+            "dy_g": 2.0, "dy_r": 2.0, "h_dist": 14.0, "vis_m": 200.0, "hp_clr": 50.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+        }
+        cam_multi_g2 = json.loads(json.dumps(cam_multi))
+        cam_multi_g2["group"] = 2
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(1),
+            "loaded": True,
+            "display_name": "Delete Act Point Test",
+            "slug": "del_act_test",
+            "track_len_m": 1000.0,
+            "track_len_exact_m": 1000.0,
+            "wp_step_m": step_m,
+            "n_wp": n_wp,
+            "step": 1,
+            "track_xyz": track_wp_xyz,
+            "track_wp_xyz": track_wp_xyz,
+            "track_wp_lr_off": [[0.0, 4.0, 0.0, -4.0] for _ in range(n_wp)],
+            "track_s": track_s,
+            "track_hp": [0] * n_wp,
+            "cams": [cam_multi, cam_single],
+            "groups": {
+                "1": {"cams": [cam_multi, cam_single], "overrides": {}},
+                "2": {"cams": [cam_multi_g2], "overrides": {}},
+                "3": {"cams": [], "overrides": {}},
+                "4": {"cams": [], "overrides": {}},
+            },
+        }
+        html_out = rf2_cam_viewer.render_studio_html(payload)
+        self.assertIn('id="btnDelActPoint"', html_out)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html_out)))
+        script_m = re.search(r"<script>\n(.*)\n</script>", html_out, re.S)
+        self.assertIsNotNone(script_m)
+        js_code = script_m.group(1)
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", title: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+        setLineDash() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, DataView, Float32Array,
+  parseFloat, parseInt, isNaN, isFinite,
+  performance: { now: () => 0 },
+  location: { protocol: "http:" },
+  confirm: () => true,
+  requestAnimationFrame: () => 1,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  window: { addEventListener() {}, innerWidth: 1200, innerHeight: 800, location: { protocol: "http:" } },
+  document: {
+    hidden: false, activeElement: null, fullscreenElement: null,
+    getElementById(id) { return byId[id] || (byId[id] = makeEl(id)); },
+    querySelectorAll(sel) {
+      if (sel === ".gbtn") return gbtns;
+      return [];
+    },
+    addEventListener() {},
+  },
+};
+sandbox.globalThis = sandbox;
+const ctx = vm.createContext(sandbox);
+vm.runInContext(jsCode, ctx);
+const evalIn = expr => vm.runInContext(expr, ctx);
+
+// 1. Single-point camera: delete button is disabled and clicking does not delete the last point
+sandbox.selectCam(1, false);
+assert.strictEqual(byId.btnDelActPoint.disabled, true);
+byId.btnDelActPoint.dispatch("click");
+assert.strictEqual(evalIn("cams[1].activation_points.length"), 1);
+
+// 2. Multi-point shared camera: delete Point 1 (index 0, wp 2) -> wp 8 becomes primary across G1 & G2
+sandbox.selectCam(0, false);
+assert.strictEqual(byId.btnDelActPoint.disabled, false);
+byId.btnDelActPoint.dispatch("click");
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 2);
+assert.strictEqual(evalIn("cams[0].act_wp"), 8);
+assert.strictEqual(evalIn("overrides['CAM_MULTI'].activation_points.length"), 2);
+assert.strictEqual(evalIn("groupCams['2'].find(c => c.name === 'CAM_MULTI').activation_points.length"), 2);
+assert.strictEqual(evalIn("groupCams['2'].find(c => c.name === 'CAM_MULTI').act_wp"), 8);
+assert.strictEqual(evalIn("groupOverrides['2']['CAM_MULTI'].activation_points.length"), 2);
+assert.strictEqual(byId.btnDelActPoint.disabled, false);
+
+// 3. Switch to Point 2 (index 1, wp 14) and delete -> 1 point left, button disabled, clamped to index 0
+byId.ovActPoint.value = "1";
+byId.ovActPoint.dispatch("change");
+byId.btnDelActPoint.dispatch("click");
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 1);
+assert.strictEqual(evalIn("cams[0].act_wp"), 8);
+assert.strictEqual(evalIn("selectedActivationPointIdx"), 0);
+assert.strictEqual(byId.btnDelActPoint.disabled, true);
+
+// Clicking again with 1 point left is a no-op
+byId.btnDelActPoint.dispatch("click");
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 1);
+
+// 4. Undo twice -> restores 2 points then 3 points (wp 2 primary in G1 & G2)
+sandbox.undoStudio();
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 2);
+assert.strictEqual(byId.btnDelActPoint.disabled, false);
+sandbox.undoStudio();
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 3);
+assert.strictEqual(evalIn("cams[0].act_wp"), 2);
+assert.strictEqual(evalIn("groupCams['2'].find(c => c.name === 'CAM_MULTI').activation_points.length"), 3);
+assert.strictEqual(byId.btnDelActPoint.disabled, false);
+
+// 5. Redo -> re-deletes Point 1 (2 points, wp 8 primary)
+sandbox.redoStudio();
+assert.strictEqual(evalIn("cams[0].activation_points.length"), 2);
+assert.strictEqual(evalIn("cams[0].act_wp"), 8);
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_path = pathlib.Path(td) / "studio_del_act.js"
+            h_path = pathlib.Path(td) / "harness.js"
+            js_path.write_text(js_code, encoding="utf-8")
+            h_path.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([node_exe, str(h_path), str(js_path), json.dumps(ids)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_studio_js_activation_rim_select_and_drag(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not installed")
+
+        n_wp = 20
+        step_m = 50.0
+        track_wp_xyz = [[float(i * step_m), 0.0, 0.0] for i in range(n_wp)]
+        track_s = [float(i * step_m) for i in range(n_wp)]
+        cam_overlap = {
+            "idx": 0, "name": "CAM_OVERLAP", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+            "pos": [100.0, 6.0, 0.0], "aim": [100.0, 1.0, 0.0],
+            "act": [100.0, 0.0, 0.0], "rad": 40.0, "act_wp": 2, "seg_s": 0, "seg_e": 7,
+            "activation_points": [
+                {"act": [100.0, 0.0, 0.0], "rad": 40.0, "act_wp": 2, "seg_s": 0, "seg_e": 7, "span_m": 350.0},
+            ],
+            "km": 0.10, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+            "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+            "dy_g": 2.0, "dy_r": 2.0, "h_dist": 0.0, "vis_m": 350.0, "hp_clr": 50.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+        }
+        cam_other = {
+            "idx": 1, "name": "CAM_OTHER", "type": "TrackingCam", "group": 1, "groups_mask": 1,
+            "pos": [600.0, 6.0, 40.0], "aim": [600.0, 1.0, 0.0],
+            "act": [600.0, 0.0, 0.0], "rad": 35.0, "act_wp": 12, "seg_s": 7, "seg_e": 14,
+            "activation_points": [
+                {"act": [600.0, 0.0, 0.0], "rad": 35.0, "act_wp": 12, "seg_s": 7, "seg_e": 14, "span_m": 350.0},
+                {"act": [800.0, 0.0, 0.0], "rad": 30.0, "act_wp": 16, "seg_s": 14, "seg_e": 19, "span_m": 250.0},
+            ],
+            "km": 0.60, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+            "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "bank",
+            "dy_g": 2.0, "dy_r": 2.0, "h_dist": 40.0, "vis_m": 350.0, "hp_clr": 50.0,
+            "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.0, "anchors": [], "ctrl_pts": [],
+        }
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(1),
+            "loaded": True,
+            "display_name": "Rim Drag Test",
+            "slug": "rim_drag_test",
+            "track_len_m": 1000.0,
+            "track_len_exact_m": 1000.0,
+            "wp_step_m": step_m,
+            "n_wp": n_wp,
+            "step": 1,
+            "track_xyz": track_wp_xyz,
+            "track_wp_xyz": track_wp_xyz,
+            "track_wp_lr_off": [[0.0, 4.0, 0.0, -4.0] for _ in range(n_wp)],
+            "track_s": track_s,
+            "track_hp": [0] * n_wp,
+            "cams": [cam_overlap, cam_other],
+            "groups": {
+                "1": {"cams": [cam_overlap, cam_other], "overrides": {}},
+                "2": {"cams": [], "overrides": {}},
+                "3": {"cams": [], "overrides": {}},
+                "4": {"cams": [], "overrides": {}},
+            },
+        }
+        html_out = rf2_cam_viewer.render_studio_html(payload)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html_out)))
+        script_m = re.search(r"<script>\n(.*)\n</script>", html_out, re.S)
+        self.assertIsNotNone(script_m)
+        js_code = script_m.group(1)
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", title: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+        setLineDash() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+byId.chkAct.checked = true;
+byId.chkG1.checked = true;
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+const winListeners = {};
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, DataView, Float32Array,
+  parseFloat, parseInt, isNaN, isFinite,
+  performance: { now: () => 0 },
+  location: { protocol: "http:" },
+  confirm: () => true,
+  requestAnimationFrame: () => 1,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  window: {
+    addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (winListeners[ev] || [])) fn({ preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    innerWidth: 1200, innerHeight: 800, location: { protocol: "http:" },
+  },
+  document: {
+    hidden: false, activeElement: null, fullscreenElement: null,
+    getElementById(id) { return byId[id] || (byId[id] = makeEl(id)); },
+    querySelectorAll(sel) {
+      if (sel === ".gbtn") return gbtns;
+      return [];
+    },
+    addEventListener() {},
+  },
+};
+sandbox.globalThis = sandbox;
+const ctx = vm.createContext(sandbox);
+vm.runInContext(jsCode, ctx);
+const evalIn = expr => vm.runInContext(expr, ctx);
+
+evalIn("view.scale = 1.0; view.cx = 0; view.cz = 0;");
+sandbox.selectCam(0, false);
+
+// 1. Left-drag outer rim of CAM_OVERLAP (cam directly on top of center [100, 0]) -> moves activation point preserving grab offset
+let [sx, sy] = sandbox.w2s(140, 0);
+byId.map.dispatch("mousedown", { button: 0, clientX: sx, clientY: sy, shiftKey: false, ctrlKey: false, metaKey: false });
+[sx, sy] = sandbox.w2s(240, 0);
+sandbox.window.dispatch("mousemove", { clientX: sx, clientY: sy, shiftKey: false });
+sandbox.window.dispatch("mouseup", { clientX: sx, clientY: sy });
+assert.strictEqual(evalIn("cams[0].act_wp"), 4);
+assert.strictEqual(evalIn("cams[0].rad"), 40.0);
+assert.strictEqual(Number(byId.ovDx.value), 0);
+
+// 2. Shift+drag outer rim -> resizes radius instead of moving
+[sx, sy] = sandbox.w2s(240, 0);
+byId.map.dispatch("mousedown", { button: 0, clientX: sx, clientY: sy, shiftKey: true, ctrlKey: false, metaKey: false });
+[sx, sy] = sandbox.w2s(265, 0);
+sandbox.window.dispatch("mousemove", { clientX: sx, clientY: sy, shiftKey: true });
+sandbox.window.dispatch("mouseup", { clientX: sx, clientY: sy });
+assert.strictEqual(evalIn("cams[0].rad"), 65);
+assert.strictEqual(evalIn("cams[0].act_wp"), 4);
+
+// 3. Click unselected camera's outer rim (CAM_OTHER Point 2 at [800, 0], rad=30 -> rim [830, 0])
+const histLenBeforeClick = evalIn("studioHistory.stack.length");
+[sx, sy] = sandbox.w2s(830, 0);
+byId.map.dispatch("mousedown", { button: 0, clientX: sx, clientY: sy, shiftKey: false, ctrlKey: false, metaKey: false });
+sandbox.window.dispatch("mouseup", { clientX: sx, clientY: sy });
+assert.strictEqual(evalIn("selectedIdx"), 1);
+assert.strictEqual(evalIn("selectedActivationPointIdx"), 1);
+assert.strictEqual(evalIn("studioHistory.stack.length"), histLenBeforeClick);
+assert.strictEqual(evalIn("overrides['CAM_OTHER']"), undefined);
+
+// Drag CAM_OTHER Point 2 rim +50m -> moves Point 2 from WP 16 (800m) to WP 17 (850m)
+[sx, sy] = sandbox.w2s(830, 0);
+byId.map.dispatch("mousedown", { button: 0, clientX: sx, clientY: sy, shiftKey: false, ctrlKey: false, metaKey: false });
+[sx, sy] = sandbox.w2s(880, 0);
+sandbox.window.dispatch("mousemove", { clientX: sx, clientY: sy, shiftKey: false });
+sandbox.window.dispatch("mouseup", { clientX: sx, clientY: sy });
+assert.strictEqual(evalIn("cams[1].activation_points[1].act_wp"), 17);
+assert.strictEqual(evalIn("studioHistory.stack.length"), histLenBeforeClick + 1);
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_path = pathlib.Path(td) / "studio_rim_drag.js"
+            h_path = pathlib.Path(td) / "harness.js"
+            js_path.write_text(js_code, encoding="utf-8")
+            h_path.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([node_exe, str(h_path), str(js_path), json.dumps(ids)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

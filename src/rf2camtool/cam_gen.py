@@ -474,6 +474,146 @@ def get_track_timing_sectors(track: AIWTrack) -> dict:
     return _build_timing_sectors_dict(s_arr, tlen, (0, s2_wp, s3_wp), source="fallback")
 
 
+def validate_timing_sector_boundaries(
+    track: AIWTrack,
+    boundaries_wp: tuple[int, int, int] | list[int],
+    *,
+    source: str = "custom",
+) -> dict:
+    """Validate `(sf_wp, s2_wp, s3_wp)` cyclic order and minimum spacing, returning normalized sectors dict."""
+    s_arr = getattr(track, "s", None)
+    tlen = float(getattr(track, "total_len", 0.0) or 0.0)
+    if s_arr is None or len(s_arr) < 3 or tlen <= 0.0:
+        raise ValueError("Track has insufficient waypoints for timing sectors.")
+    if len(boundaries_wp) != 3:
+        raise ValueError("Timing sector boundaries must have 3 waypoint indices (S/F, S2, S3).")
+    n = len(s_arr)
+    sf_wp, s2_wp, s3_wp = (int(boundaries_wp[0]) % n, int(boundaries_wp[1]) % n, int(boundaries_wp[2]) % n)
+    if len({sf_wp, s2_wp, s3_wp}) != 3:
+        raise ValueError("Timing sector boundaries (S/F, S2, S3) must be distinct waypoints.")
+    min_sec_m = min(10.0, tlen * 0.05)
+    sf_s = float(s_arr[sf_wp])
+    d2 = float((float(s_arr[s2_wp]) - sf_s) % tlen)
+    d3 = float((float(s_arr[s3_wp]) - sf_s) % tlen)
+    if d2 < min_sec_m or (d3 - d2) < min_sec_m or (tlen - d3) < min_sec_m:
+        raise ValueError(
+            f"Timing sectors must preserve cyclic order S/F < S2 < S3 with at least {min_sec_m:.1f}m per sector."
+        )
+    return _build_timing_sectors_dict(s_arr, tlen, (sf_wp, s2_wp, s3_wp), source=source)
+
+
+def _rewrite_aiw_scalar_line(line: str, key: str, new_val_str: str) -> str:
+    """Replace the value on a `key=val` or `key=(val)` AIW line while preserving indent, comment, and newline."""
+    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+    body = line[: len(line) - len(eol)] if eol else line
+    code_part, comment_sep, comment_tail = body.partition("//")
+    m = re.match(rf"^(\s*{re.escape(key)}\s*=\s*)(\(?[^)\s]+?\)?)(\s*)$", code_part)
+    if not m:
+        return line
+    prefix, old_val, ws_after = m.groups()
+    if old_val.startswith("(") and old_val.endswith(")") and not new_val_str.startswith("("):
+        formatted = f"({new_val_str})"
+    else:
+        formatted = new_val_str
+    rebuilt = f"{prefix}{formatted}{ws_after}"
+    if comment_sep:
+        rebuilt += f"{comment_sep}{comment_tail}"
+    return rebuilt + eol
+
+
+def write_aiw_timing_sectors(
+    aiw_path: Path,
+    track: AIWTrack,
+    boundaries_wp: tuple[int, int, int] | list[int],
+    *,
+    make_backup: bool = True,
+) -> dict:
+    """Patch `sector_1_length`, `sector_2_length`, and main-branch `wp_score` in an rF2 `.AIW` file."""
+    sec_dict = validate_timing_sector_boundaries(track, boundaries_wp, source="aiw_wp_score")
+    sf_wp, s2_wp, s3_wp = sec_dict["boundaries_wp"]
+    d2 = float(sec_dict["sectors"][0]["end_lap_m"])
+    d3 = float(sec_dict["sectors"][1]["end_lap_m"])
+    tlen = float(track.total_len)
+    s_arr = track.s
+    sf_s = float(s_arr[sf_wp])
+
+    raw_bytes = aiw_path.read_bytes()
+    lines = raw_bytes.decode("latin-1").splitlines(keepends=True)
+
+    out_lines: list[str] = []
+    block_lines: list[str] = []
+    in_wp_block = False
+    main_idx = 0
+
+    def flush_wp_block() -> None:
+        nonlocal main_idx, block_lines
+        if not block_lines:
+            return
+        branch = 0
+        for bl in block_lines:
+            code = bl.split("//", 1)[0].strip()
+            if code.startswith("wp_branchID="):
+                try:
+                    branch = int(code.split("=", 1)[1].strip("()").split(",")[0])
+                except ValueError:
+                    branch = 0
+                break
+        if branch == 0:
+            if main_idx < len(s_arr):
+                lap_dist = 0.0 if main_idx == sf_wp else float((float(s_arr[main_idx]) - sf_s) % tlen)
+                sector_id = 0 if lap_dist < (d2 - 1e-6) else (1 if lap_dist < (d3 - 1e-6) else 2)
+                for idx_l, bl in enumerate(block_lines):
+                    if bl.split("//", 1)[0].strip().startswith("wp_score="):
+                        block_lines[idx_l] = _rewrite_aiw_scalar_line(
+                            bl, "wp_score", f"({sector_id},{lap_dist:.4f})"
+                        )
+            main_idx += 1
+        out_lines.extend(block_lines)
+        block_lines = []
+
+    for line in lines:
+        code = line.split("//", 1)[0].strip()
+        if code.startswith("wp_pos="):
+            if in_wp_block:
+                flush_wp_block()
+            in_wp_block = True
+            block_lines.append(line)
+            continue
+        if in_wp_block:
+            if code.startswith("["):
+                flush_wp_block()
+                in_wp_block = False
+            else:
+                block_lines.append(line)
+                continue
+        if code.startswith("sector_1_length="):
+            out_lines.append(_rewrite_aiw_scalar_line(line, "sector_1_length", f"{d2:.4f}"))
+        elif code.startswith("sector_2_length="):
+            out_lines.append(_rewrite_aiw_scalar_line(line, "sector_2_length", f"{d3:.4f}"))
+        else:
+            out_lines.append(line)
+
+    if in_wp_block:
+        flush_wp_block()
+
+    if main_idx != len(s_arr):
+        raise ValueError(
+            f"AIW main-branch waypoint count mismatch ({main_idx} in file vs {len(s_arr)} loaded); aborted write."
+        )
+
+    bak_path = aiw_path.with_suffix(aiw_path.suffix + ".bak")
+    if make_backup and not bak_path.exists():
+        bak_path.write_bytes(raw_bytes)
+
+    aiw_path.write_bytes("".join(out_lines).encode("latin-1", errors="replace"))
+    return {
+        "ok": True,
+        "aiw_path": str(aiw_path),
+        "backup_path": str(bak_path) if bak_path.exists() else "",
+        "sectors": sec_dict,
+    }
+
+
 def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
     """Parse main-branch (wp_branchID=0) geometry from an rF2 .AIW file."""
     wps: list[list[float]] = []
@@ -3680,12 +3820,16 @@ def write_cam_file(
             continue
         gm = re.search(r"Groups=(\d+)", full)
         gv = int(gm.group(1)) if gm else 1
-        if gv == target_bit and ctype != "LocalCam":
-            continue
-        if remap_g15_to_g1 and target_group != 1 and gv == 15 and ctype != "LocalCam":
-            new_gv = gv & ~target_bit
-            full = re.sub(r"Groups=15\b", f"Groups={new_gv if target_group != 2 else 1}", full)
-            remapped_count += 1
+        if ctype != "LocalCam" and (gv & target_bit):
+            if remap_g15_to_g1 and target_group != 1 and gv == 15:
+                new_gv = gv & ~target_bit
+                full = re.sub(r"Groups=15\b", f"Groups={new_gv if target_group != 2 else 1}", full)
+                remapped_count += 1
+            else:
+                remaining_gv = gv & ~target_bit
+                if remaining_gv == 0:
+                    continue
+                full = re.sub(r"Groups=\d+\b", f"Groups={remaining_gv}", full, count=1)
         kept_blocks.append(full.strip())
         kept_meta.append((ctype, cname))
 
