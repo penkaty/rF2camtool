@@ -539,6 +539,72 @@ def is_rf2_install_root(path: Path) -> bool:
     return (rp / "ModDev" / "Locations").is_dir() or (rp / "Installed" / "Locations").is_dir()
 
 
+def resolve_rf2_root_from_path(path: Path | None) -> Path | None:
+    """Walk path and its parents to find the containing rFactor 2 install root, if any."""
+    if path is None:
+        return None
+    try:
+        rp = path.resolve()
+    except OSError:
+        return None
+    for cand in (rp, *rp.parents):
+        if is_rf2_install_root(cand):
+            return cand
+    return None
+
+
+def resolve_userdata_cameras_cam_path(
+    layout: TrackLayout,
+    rf2_root: Path | None = None,
+) -> Path | None:
+    """Resolve `<rF2_root>/UserData/Cameras/<cam_filename>` for a track layout, or None if no root."""
+    root = resolve_rf2_root_from_path(layout.root_dir)
+    if root is None and rf2_root is not None and is_rf2_install_root(rf2_root):
+        try:
+            root = rf2_root.resolve()
+        except OSError:
+            root = None
+    if root is None:
+        return None
+    cam_filename = layout.cam_path.name if layout.cam_path is not None else f"{layout.scn_path.stem}.cam"
+    return root / "UserData" / "Cameras" / cam_filename
+
+
+_BROADCAST_CUSTOM_CAMS_RE = re.compile(r'("Broadcast Custom Cameras"\s*:\s*)(true|false)', re.I)
+
+
+def get_broadcast_custom_cameras_status(rf2_root: Path | None) -> dict:
+    """Inspect `<rF2_root>/UserData/player/player.json` for the Broadcast Custom Cameras flag."""
+    if rf2_root is None:
+        return {"player_json": None, "exists": False, "enabled": None}
+    pj = rf2_root / "UserData" / "player" / "player.json"
+    if not pj.is_file():
+        return {"player_json": str(pj), "exists": False, "enabled": None}
+    try:
+        text = pj.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"player_json": str(pj), "exists": False, "enabled": None}
+    m = _BROADCAST_CUSTOM_CAMS_RE.search(text)
+    enabled = (m.group(2).lower() == "true") if m else None
+    return {"player_json": str(pj), "exists": True, "enabled": enabled}
+
+
+def set_broadcast_custom_cameras(rf2_root: Path, enabled: bool = True) -> dict:
+    """Toggle `"Broadcast Custom Cameras"` in `<rF2_root>/UserData/player/player.json` in place."""
+    pj = rf2_root / "UserData" / "player" / "player.json"
+    if not pj.is_file():
+        raise FileNotFoundError(f"player.json not found at: {pj}")
+    text = pj.read_text(encoding="utf-8", errors="replace")
+    val_str = "true" if enabled else "false"
+    new_text, count = _BROADCAST_CUSTOM_CAMS_RE.subn(rf"\g<1>{val_str}", text, count=1)
+    if count == 0:
+        raise ValueError(f'"Broadcast Custom Cameras" key not found in {pj}')
+    pj.write_text(new_text, encoding="utf-8")
+    status = get_broadcast_custom_cameras_status(rf2_root)
+    status["ok"] = True
+    return status
+
+
 def find_rf2_install_roots(explicit_root: Path | None = None) -> list[Path]:
     """Discover rFactor 2 installation folders containing ModDev/Locations or Installed/Locations."""
     candidates: list[Path] = []

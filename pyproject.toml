@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rf2camtool"
-version = "0.1.0"
+version = "1.0.0"
 description = "rFactor 2 automated spectator camera generator, GMT3 occlusion engine, and WebGL 3D peek viewer"
 readme = "README.md"
 requires-python = ">=3.12"

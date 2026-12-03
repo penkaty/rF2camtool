@@ -39,6 +39,7 @@ class AIWTrack:
     kappa: np.ndarray      # (N,) signed horizontal curvature (1/m)
     is_hairpin: np.ndarray # (N,) bool: tight corner / foldback zone
     timing_sectors: dict | None = None
+    fast_pts: np.ndarray | None = None
 
 
 @dataclass
@@ -623,6 +624,7 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
     widths: list[list[float]] = []
     dwidths: list[list[float]] = []
     wp_scores: list[tuple[int, float] | None] = []
+    fast_lats: list[float] = []
     sector_1_len: float | None = None
     sector_2_len: float | None = None
     cur: dict = {}
@@ -635,6 +637,7 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
             widths.append(cur.get("width", [3.5, 3.5, 4.0, 4.0]))
             dwidths.append(cur.get("dwidth", [4.0, 4.0, 0.0, 0.0]))
             wp_scores.append(cur.get("wp_score"))
+            fast_lats.append(float(cur.get("fast_lat", 0.0)))
 
     with aiw_path.open("r", encoding="latin-1", errors="replace") as fh:
         for raw in fh:
@@ -669,6 +672,20 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
                     parts = s.split("=", 1)[1].strip("()").split(",")
                     if len(parts) >= 2:
                         cur["wp_score"] = (int(float(parts[0])), float(parts[1]))
+                except ValueError:
+                    pass
+            elif s.startswith("wp_pathinfo2="):
+                try:
+                    parts = s.split("=", 1)[1].strip("()").split(",")
+                    if len(parts) >= 2 and int(float(parts[0])) == 0:
+                        cur["fast_lat"] = float(parts[1])
+                except ValueError:
+                    pass
+            elif s.startswith("wp_path=") and "fast_lat" not in cur:
+                try:
+                    parts = s.split("=", 1)[1].strip("()").split(",")
+                    if len(parts) >= 1 and parts[0].strip():
+                        cur["fast_lat"] = float(parts[0])
                 except ValueError:
                     pass
         flush()
@@ -732,6 +749,13 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
         s_arr, total_len, wp_scores, sector_1_len, sector_2_len
     )
 
+    fast_lat_arr = np.asarray(fast_lats, dtype=np.float64)
+    fast_lat_arr = np.where(np.isfinite(fast_lat_arr), fast_lat_arr, 0.0)
+    max_left = np.maximum(np.maximum(width[:, 0], width[:, 2]), 1.0) + 1.5
+    max_right = np.maximum(np.maximum(width[:, 1], width[:, 3]), 1.0) + 1.5
+    fast_lat_arr = np.clip(fast_lat_arr, -max_left, max_right)
+    fast_pts = pts + fast_lat_arr[:, None] * perp
+
     return AIWTrack(
         pts=pts,
         perp=perp,
@@ -746,6 +770,7 @@ def parse_aiw_main_branch(aiw_path: Path) -> AIWTrack:
         kappa=kappa,
         is_hairpin=hp_dil,
         timing_sectors=timing_sectors,
+        fast_pts=fast_pts,
     )
 
 
@@ -845,10 +870,10 @@ def compute_track_edge_offsets(track: AIWTrack) -> np.ndarray:
     w_r = np.maximum(0.5, track.width[:, 1] - 0.5)
     return np.column_stack(
         [
-            track.lat_left[:, 0] * w_l,
-            track.lat_left[:, 2] * w_l,
-            -track.lat_left[:, 0] * w_r,
-            -track.lat_left[:, 2] * w_r,
+            -track.lat_left[:, 0] * w_l,
+            -track.lat_left[:, 2] * w_l,
+            track.lat_left[:, 0] * w_r,
+            track.lat_left[:, 2] * w_r,
         ]
     )
 

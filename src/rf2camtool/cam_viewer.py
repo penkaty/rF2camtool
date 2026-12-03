@@ -133,77 +133,138 @@ def _expand_billboard_trees(bbs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(tri_list, axis=0), np.concatenate(col_list, axis=0)
 
 
+RFM2_MAGIC = 0x52464D32
+_RFM2_VTX_DTYPE = np.dtype(
+    [("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("a", "u1")]
+)
+
+MESH_QUALITY_PRESETS: dict[str, dict[str, float | int]] = {
+    "low": {
+        "radius": 750.0,
+        "max_tris": 120000,
+        "bldg_cap": 35000,
+        "fence_cap": 15000,
+        "prop_cap": 15000,
+        "tree_cap": 12000,
+        "bb_cap": 700,
+        "crowd_cap": 200,
+    },
+    "med": {
+        "radius": 1100.0,
+        "max_tris": 220000,
+        "bldg_cap": 70000,
+        "fence_cap": 30000,
+        "prop_cap": 35000,
+        "tree_cap": 25000,
+        "bb_cap": 1100,
+        "crowd_cap": 300,
+    },
+    "high": {
+        "radius": 1400.0,
+        "max_tris": 340000,
+        "bldg_cap": 115000,
+        "fence_cap": 45000,
+        "prop_cap": 55000,
+        "tree_cap": 40000,
+        "bb_cap": 1600,
+        "crowd_cap": 400,
+    },
+}
+
+
+def _select_nearest_ids(ids: np.ndarray, d2: np.ndarray, limit: int) -> np.ndarray:
+    """Keep up to `limit` nearest items without stride-slicing holes inside meshes."""
+    if len(ids) <= limit:
+        return ids
+    if limit <= 0:
+        return ids[:0]
+    keep = np.argpartition(d2, limit)[:limit]
+    return ids[keep]
+
+
+def _shade_tris(
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    base_rgb: np.ndarray,
+    sun: np.ndarray,
+    *,
+    key_weight: float = 0.42,
+) -> np.ndarray:
+    """Compute hemisphere + directional sun shading for triangle faces."""
+    nrm = np.cross(v1 - v0, v2 - v0)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+    up_fac = (0.5 + 0.5 * np.clip(nrm[:, 1], -1.0, 1.0))[:, None]
+    sky = np.array([[0.88, 0.94, 1.04]], dtype=np.float32)
+    gnd = np.array([[0.58, 0.54, 0.48]], dtype=np.float32)
+    hemi = gnd * (1.0 - up_fac) + sky * up_fac
+    sun_key = key_weight * np.abs(nrm @ sun)[:, None]
+    return np.clip(base_rgb * ((1.0 - key_weight) * hemi + sun_key), 0.0, 1.0).astype(np.float32)
+
+
 def extract_local_gmt_mesh(
     geom: rf2_gmt.SpatialTrackGeometry,
     cx: float,
     cy: float,
     cz: float,
-    radius: float = 1230.0,
-    max_tris: int = 160000,
+    radius: float | None = None,
+    max_tris: int | None = None,
     *,
     include_trees: bool = True,
     include_props: bool = True,
+    include_crowds: bool = True,
+    quality: str = "high",
 ) -> bytes:
-    """Extract shaded local GMT triangles + crowds + optional trees/trackside objects as binary buffer.
+    """Extract shaded local GMT triangles + crowds + fences + trees/props as packed RFM2 binary buffer.
 
-    Format: uint32 opaque_tri_count + uint32 tree_tri_count + float32[total, 3, 6] (x, y, z, r, g, b).
+    Format: uint32 magic ('RFM2' LE = 0x52464D32) + uint32 opaque_cnt + uint32 fence_cnt + uint32 tree_cnt
+    followed by (opaque_cnt + fence_cnt + tree_cnt) * 3 vertices of (float32 x, y, z + uint8 r, g, b, a).
     """
-    near_r2 = 450.0 * 450.0
-    tri_ids = geom._query_box_tris(cx - radius, cx + radius, cz - radius, cz + radius)
+    preset = MESH_QUALITY_PRESETS.get(str(quality).lower(), MESH_QUALITY_PRESETS["high"])
+    eff_radius = float(preset["radius"]) if radius is None else float(radius)
+    eff_max_tris = int(preset["max_tris"]) if max_tris is None else int(max_tris)
+    bldg_cap = int(preset["bldg_cap"])
+    fence_cap = int(preset["fence_cap"])
+    prop_cap = int(preset["prop_cap"])
+    tree_cap = int(preset["tree_cap"])
+    bb_cap = int(preset["bb_cap"])
+    crowd_cap = int(preset["crowd_cap"])
+
+    tri_ids = geom._query_box_tris(cx - eff_radius, cx + eff_radius, cz - eff_radius, cz + eff_radius)
     if len(tri_ids) > 0:
         mids = 0.5 * (geom.tri_min[tri_ids] + geom.tri_max[tri_ids])
         d2 = (mids[:, 0] - cx) ** 2 + (mids[:, 2] - cz) ** 2
-        in_r = (d2 <= radius * radius) & (np.abs(mids[:, 1] - cy) <= 400.0)
+        in_r = (d2 <= eff_radius * eff_radius) & (np.abs(mids[:, 1] - cy) <= 450.0)
         tri_ids = tri_ids[in_r]
         d2 = d2[in_r]
     else:
         d2 = np.empty(0, dtype=np.float32)
 
-    bldg_mask = tri_ids >= geom.n_ground_tris
-    bldg_ids = tri_ids[bldg_mask]
-    bldg_d2 = d2[bldg_mask]
-    gnd_ids = tri_ids[~bldg_mask]
-    gnd_d2 = d2[~bldg_mask]
+    n_solid = int(getattr(geom, "n_solid_tris", len(geom.tris)))
+    gnd_mask = tri_ids < geom.n_ground_tris
+    bldg_mask = (tri_ids >= geom.n_ground_tris) & (tri_ids < n_solid)
+    fence_mask = tri_ids >= n_solid
 
-    if len(bldg_ids) > 55000:
-        near_b = bldg_d2 <= near_r2
-        b_near = bldg_ids[near_b]
-        b_far = bldg_ids[~near_b]
-        if len(b_near) >= 55000:
-            step_b = max(1, len(b_near) // 55000)
-            bldg_ids = b_near[::step_b][:55000]
-        else:
-            left_b = 55000 - len(b_near)
-            step_bf = max(1, len(b_far) // max(1, left_b))
-            bldg_ids = np.concatenate([b_near, b_far[::step_bf][:left_b]])
+    gnd_ids = tri_ids[gnd_mask]
+    gnd_d2 = d2[gnd_mask]
+    bldg_ids = _select_nearest_ids(tri_ids[bldg_mask], d2[bldg_mask], bldg_cap)
+    fence_ids = _select_nearest_ids(tri_ids[fence_mask], d2[fence_mask], fence_cap)
 
     prop_tri_ids = np.empty(0, dtype=np.int32)
     if include_props and len(getattr(geom, "prop_tris", ())) > 0:
-        p_cand = geom._query_box_prop_tris(cx - radius, cx + radius, cz - radius, cz + radius)
+        p_cand = geom._query_box_prop_tris(cx - eff_radius, cx + eff_radius, cz - eff_radius, cz + eff_radius)
         if len(p_cand) > 0:
             pmids = geom.prop_tri_mids[p_cand]
             pd2 = (pmids[:, 0] - cx) ** 2 + (pmids[:, 2] - cz) ** 2
-            pin = (pd2 <= radius * radius) & (np.abs(pmids[:, 1] - cy) <= 350.0)
-            prop_tri_ids = p_cand[pin]
-            prop_d2 = pd2[pin]
-            if len(prop_tri_ids) > 24000:
-                near_p = prop_d2 <= near_r2
-                p_near = prop_tri_ids[near_p]
-                p_far = prop_tri_ids[~near_p]
-                if len(p_near) >= 24000:
-                    prop_tri_ids = p_near[:: max(1, len(p_near) // 24000)][:24000]
-                else:
-                    left_p = 24000 - len(p_near)
-                    step_pf = max(1, len(p_far) // max(1, left_p))
-                    prop_tri_ids = np.concatenate([p_near, p_far[::step_pf][:left_p]])
+            pin = (pd2 <= eff_radius * eff_radius) & (np.abs(pmids[:, 1] - cy) <= 400.0)
+            prop_tri_ids = _select_nearest_ids(p_cand[pin], pd2[pin], prop_cap)
 
     crowd_tris = np.empty((0, 3, 3), dtype=np.float32)
     crowd_cols = np.empty((0, 3), dtype=np.float32)
-    if len(geom.crowd_pts) > 0:
+    if include_crowds and len(geom.crowd_pts) > 0:
         cd2 = (geom.crowd_pts[:, 0] - cx) ** 2 + (geom.crowd_pts[:, 2] - cz) ** 2
-        c_near = geom.crowd_pts[(cd2 <= 450.0 * 450.0) & (np.abs(geom.crowd_pts[:, 1] - cy) <= 80.0)]
-        if len(c_near) > 350:
-            c_near = c_near[:: max(1, len(c_near) // 350)][:350]
+        cin = (cd2 <= 500.0 * 500.0) & (np.abs(geom.crowd_pts[:, 1] - cy) <= 80.0)
+        c_near = _select_nearest_ids(geom.crowd_pts[cin], cd2[cin], crowd_cap)
         crowd_tris, crowd_cols = _make_box_tris(
             c_near.astype(np.float32),
             np.array([0.32, 0.88, 0.32], dtype=np.float32),
@@ -216,60 +277,34 @@ def extract_local_gmt_mesh(
     bb_cols = np.empty((0, 3), dtype=np.float32)
     if include_trees:
         if len(geom.tree_tris) > 0:
-            t_cand = geom._query_box_tree_tris(cx - radius, cx + radius, cz - radius, cz + radius)
+            t_cand = geom._query_box_tree_tris(cx - eff_radius, cx + eff_radius, cz - eff_radius, cz + eff_radius)
             if len(t_cand) > 0:
                 tmids = geom.tree_tri_mids[t_cand]
                 td2 = (tmids[:, 0] - cx) ** 2 + (tmids[:, 2] - cz) ** 2
-                tin = (td2 <= radius * radius) & (np.abs(tmids[:, 1] - cy) <= 350.0)
-                tree_tri_ids = t_cand[tin]
-                tree_d2 = td2[tin]
-                if len(tree_tri_ids) > 20000:
-                    near_t = tree_d2 <= near_r2
-                    t_near = tree_tri_ids[near_t]
-                    t_far = tree_tri_ids[~near_t]
-                    if len(t_near) >= 20000:
-                        tree_tri_ids = t_near[:: max(1, len(t_near) // 20000)][:20000]
-                    else:
-                        left_t = 20000 - len(t_near)
-                        step_tf = max(1, len(t_far) // max(1, left_t))
-                        tree_tri_ids = np.concatenate([t_near, t_far[::step_tf][:left_t]])
+                tin = (td2 <= eff_radius * eff_radius) & (np.abs(tmids[:, 1] - cy) <= 380.0)
+                tree_tri_ids = _select_nearest_ids(t_cand[tin], td2[tin], tree_cap)
         if len(geom.tree_billboards) > 0:
-            b_cand = geom._query_box_billboards(cx - radius, cx + radius, cz - radius, cz + radius)
+            b_cand = geom._query_box_billboards(cx - eff_radius, cx + eff_radius, cz - eff_radius, cz + eff_radius)
             if len(b_cand) > 0:
                 bbs = geom.tree_billboards[b_cand]
                 bd2 = (bbs[:, 0] - cx) ** 2 + (bbs[:, 2] - cz) ** 2
-                bin_r = (bd2 <= radius * radius) & (np.abs(bbs[:, 1] - cy) <= 300.0)
-                bbs = bbs[bin_r]
-                bd2 = bd2[bin_r]
-                if len(bbs) > 1400:
-                    order = np.argsort(bd2)
-                    keep_near = order[:600]
-                    far_order = order[600:]
-                    left_bb = 1400 - len(keep_near)
-                    step_bb = max(1, len(far_order) // max(1, left_bb))
-                    sel = np.concatenate([keep_near, far_order[::step_bb][:left_bb]])
-                    bbs = bbs[sel]
+                bin_r = (bd2 <= eff_radius * eff_radius) & (np.abs(bbs[:, 1] - cy) <= 320.0)
+                bbs = _select_nearest_ids(bbs[bin_r], bd2[bin_r], bb_cap)
                 bb_tris, bb_cols = _expand_billboard_trees(bbs)
 
-    used_non_ground = len(bldg_ids) + len(prop_tri_ids) + len(crowd_tris) + len(tree_tri_ids) + len(bb_tris)
-    rem_budget = max(16000, max_tris - used_non_ground)
-    if len(gnd_ids) > rem_budget:
-        near_g = gnd_d2 <= near_r2
-        g_near = gnd_ids[near_g]
-        g_far = gnd_ids[~near_g]
-        if len(g_near) >= rem_budget:
-            step_g = max(1, len(g_near) // rem_budget)
-            gnd_ids = g_near[::step_g][:rem_budget]
-        else:
-            left = rem_budget - len(g_near)
-            step_f = max(1, len(g_far) // max(1, left))
-            gnd_ids = np.concatenate([g_near, g_far[::step_f][:left]])
+    used_non_ground = (
+        len(bldg_ids) + len(fence_ids) + len(prop_tri_ids) + len(crowd_tris) + len(tree_tri_ids) + len(bb_tris)
+    )
+    rem_budget = max(24000, eff_max_tris - used_non_ground)
+    gnd_ids = _select_nearest_ids(gnd_ids, gnd_d2, rem_budget)
 
     sun = np.array([0.45, 0.82, 0.35], dtype=np.float32)
     sun /= np.linalg.norm(sun)
 
     opaque_tris: list[np.ndarray] = []
     opaque_cols: list[np.ndarray] = []
+    fence_tri_chunks: list[np.ndarray] = []
+    fence_col_chunks: list[np.ndarray] = []
     tree_tri_chunks: list[np.ndarray] = []
     tree_col_chunks: list[np.ndarray] = []
 
@@ -278,60 +313,76 @@ def extract_local_gmt_mesh(
         gv0, gv1, gv2 = geom.verts[gt[:, 0]], geom.verts[gt[:, 1]], geom.verts[gt[:, 2]]
         nrm = np.cross(gv1 - gv0, gv2 - gv0)
         nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
-        shade = (0.40 + 0.60 * np.abs(nrm @ sun))[:, None]
         slope_steep = np.abs(nrm[:, 1]) < 0.78
         base_g = np.where(
             slope_steep[:, None],
             np.array([[0.46, 0.42, 0.33]], dtype=np.float32),
-            np.array([[0.34, 0.43, 0.29]], dtype=np.float32),
+            np.array([[0.34, 0.44, 0.29]], dtype=np.float32),
         )
+        raw_surf = getattr(geom, "ground_surf", None)
+        if raw_surf is not None and len(raw_surf) >= geom.n_ground_tris:
+            gsurf = raw_surf[gnd_ids]
+            surf_palette = np.array(
+                [
+                    [0.34, 0.44, 0.29],  # SURF_GRASS (0)
+                    [0.23, 0.24, 0.26],  # SURF_ASPHALT (1)
+                    [0.76, 0.32, 0.28],  # SURF_KERB (2)
+                    [0.65, 0.58, 0.45],  # SURF_GRAVEL (3)
+                    [0.86, 0.86, 0.84],  # SURF_PAINT (4)
+                    [0.24, 0.44, 0.62],  # SURF_WATER (5)
+                    [0.38, 0.39, 0.41],  # SURF_CONCRETE (6)
+                ],
+                dtype=np.float32,
+            )
+            non_grass = (gsurf > 0) & (gsurf < len(surf_palette))
+            if np.any(non_grass):
+                base_g[non_grass] = surf_palette[gsurf[non_grass]]
         opaque_tris.append(np.stack([gv0, gv1, gv2], axis=1))
-        opaque_cols.append((base_g * shade).astype(np.float32))
+        opaque_cols.append(_shade_tris(gv0, gv1, gv2, base_g, sun, key_weight=0.40))
 
     if len(bldg_ids) > 0:
         bt = geom.tris[bldg_ids]
         bv0, bv1, bv2 = geom.verts[bt[:, 0]], geom.verts[bt[:, 1]], geom.verts[bt[:, 2]]
-        nrm = np.cross(bv1 - bv0, bv2 - bv0)
-        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
-        shade = (0.42 + 0.58 * np.abs(nrm @ sun))[:, None]
-        base_b = np.array([[0.78, 0.64, 0.50]], dtype=np.float32)
+        base_b = np.array([[0.76, 0.64, 0.52]], dtype=np.float32)
         opaque_tris.append(np.stack([bv0, bv1, bv2], axis=1))
-        opaque_cols.append((base_b * shade).astype(np.float32))
+        opaque_cols.append(_shade_tris(bv0, bv1, bv2, base_b, sun, key_weight=0.44))
 
     if len(prop_tri_ids) > 0:
         pt = geom.prop_tris[prop_tri_ids]
         pv0, pv1, pv2 = geom.prop_verts[pt[:, 0]], geom.prop_verts[pt[:, 1]], geom.prop_verts[pt[:, 2]]
-        nrm = np.cross(pv1 - pv0, pv2 - pv0)
-        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
-        shade = (0.42 + 0.58 * np.abs(nrm @ sun))[:, None]
-        base_p = np.array([[0.58, 0.62, 0.68]], dtype=np.float32)
+        base_p = np.array([[0.60, 0.64, 0.70]], dtype=np.float32)
         opaque_tris.append(np.stack([pv0, pv1, pv2], axis=1))
-        opaque_cols.append((base_p * shade).astype(np.float32))
+        opaque_cols.append(_shade_tris(pv0, pv1, pv2, base_p, sun, key_weight=0.44))
 
     if len(crowd_tris) > 0:
         opaque_tris.append(crowd_tris)
         opaque_cols.append(crowd_cols)
 
+    if len(fence_ids) > 0:
+        ft = geom.tris[fence_ids]
+        fv0, fv1, fv2 = geom.verts[ft[:, 0]], geom.verts[ft[:, 1]], geom.verts[ft[:, 2]]
+        base_f = np.array([[0.64, 0.70, 0.76]], dtype=np.float32)
+        fence_tri_chunks.append(np.stack([fv0, fv1, fv2], axis=1))
+        fence_col_chunks.append(_shade_tris(fv0, fv1, fv2, base_f, sun, key_weight=0.32))
+
     if len(tree_tri_ids) > 0:
         tt = geom.tree_tris[tree_tri_ids]
         tv0, tv1, tv2 = geom.tree_verts[tt[:, 0]], geom.tree_verts[tt[:, 1]], geom.tree_verts[tt[:, 2]]
-        nrm = np.cross(tv1 - tv0, tv2 - tv0)
-        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
-        shade = (0.48 + 0.52 * np.abs(nrm @ sun))[:, None]
-        base_t = np.array([[0.18, 0.38, 0.16]], dtype=np.float32)
+        base_t = np.array([[0.18, 0.39, 0.16]], dtype=np.float32)
         tree_tri_chunks.append(np.stack([tv0, tv1, tv2], axis=1))
-        tree_col_chunks.append((base_t * shade).astype(np.float32))
+        tree_col_chunks.append(_shade_tris(tv0, tv1, tv2, base_t, sun, key_weight=0.38))
 
     if len(bb_tris) > 0:
         tree_tri_chunks.append(bb_tris)
         tree_col_chunks.append(bb_cols)
 
-    if not opaque_tris and not tree_tri_chunks:
-        return struct.pack("<2I", 0, 0)
+    if not opaque_tris and not fence_tri_chunks and not tree_tri_chunks:
+        return struct.pack("<4I", RFM2_MAGIC, 0, 0, 0)
 
     all_t: list[np.ndarray] = []
     all_c: list[np.ndarray] = []
     opaque_cnt = 0
+    fence_cnt = 0
     tree_cnt = 0
     if opaque_tris:
         ot = np.concatenate(opaque_tris, axis=0).astype(np.float32, copy=False)
@@ -339,6 +390,12 @@ def extract_local_gmt_mesh(
         opaque_cnt = len(ot)
         all_t.append(ot)
         all_c.append(oc)
+    if fence_tri_chunks:
+        ft_arr = np.concatenate(fence_tri_chunks, axis=0).astype(np.float32, copy=False)
+        fc_arr = np.concatenate(fence_col_chunks, axis=0).astype(np.float32, copy=False)
+        fence_cnt = len(ft_arr)
+        all_t.append(ft_arr)
+        all_c.append(fc_arr)
     if tree_tri_chunks:
         tr_t = np.concatenate(tree_tri_chunks, axis=0).astype(np.float32, copy=False)
         tr_c = np.concatenate(tree_col_chunks, axis=0).astype(np.float32, copy=False)
@@ -347,11 +404,16 @@ def extract_local_gmt_mesh(
         all_c.append(tr_c)
 
     joined_t = np.concatenate(all_t, axis=0)
-    joined_c = np.concatenate(all_c, axis=0)
-    packed = np.empty((opaque_cnt + tree_cnt, 3, 6), dtype=np.float32)
-    packed[:, :, :3] = joined_t
-    packed[:, :, 3:] = joined_c[:, None, :]
-    return struct.pack("<2I", opaque_cnt, tree_cnt) + packed.tobytes()
+    joined_c = np.clip(np.concatenate(all_c, axis=0) * 255.0, 0.0, 255.0).astype(np.uint8)
+    packed = np.empty((opaque_cnt + fence_cnt + tree_cnt, 3), dtype=_RFM2_VTX_DTYPE)
+    packed["x"] = joined_t[:, :, 0]
+    packed["y"] = joined_t[:, :, 1]
+    packed["z"] = joined_t[:, :, 2]
+    packed["r"] = joined_c[:, None, 0]
+    packed["g"] = joined_c[:, None, 1]
+    packed["b"] = joined_c[:, None, 2]
+    packed["a"] = 255
+    return struct.pack("<4I", RFM2_MAGIC, opaque_cnt, fence_cnt, tree_cnt) + packed.tobytes()
 
 
 def serialize_placed_cams(placed: list[dict | Any], track: Any) -> list[dict]:
@@ -489,6 +551,7 @@ def empty_studio_payload(active_group: int = 1) -> dict:
         },
         "track_xyz": [],
         "track_wp_lr_off": [],
+        "track_fast_xyz": [],
         "track_hp": [],
         "sectors": None,
         "aiw_sectors": None,
@@ -555,6 +618,9 @@ def write_html_review(
         "track_xyz": np.round(pts_sub, 2).tolist(),
         "track_wp_xyz": np.round(track.pts, 2).tolist(),
         "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(track), 2).tolist(),
+        "track_fast_xyz": np.round(
+            track.fast_pts if getattr(track, "fast_pts", None) is not None else track.pts, 2
+        ).tolist(),
         "track_s": np.round(track.s, 3).tolist(),
         "track_hp": hp_sub.astype(int).tolist(),
         "sectors": cam_gen.get_track_timing_sectors(track),
@@ -578,6 +644,7 @@ def render_studio_html(payload: dict) -> str:
     """Render the self-contained interactive camera studio HTML from a studio payload dict."""
     from rf2camtool import cam_gen
     track_name = str(payload.get("display_name") or "rF2 Camera Studio")
+    page_title = f"{track_name} — rF2 Camera Studio" if payload.get("loaded") else "rF2 Camera Studio"
     init_group = int(payload.get("active_group") or 1)
     if init_group not in (1, 2, 3, 4):
         init_group = 1
@@ -596,7 +663,7 @@ def render_studio_html(payload: dict) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>{track_name} — rF2 Camera Studio</title>
+<title>{page_title}</title>
 <style>
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0f1216; color: #e6edf3; display: grid; grid-template-columns: 360px 1fr 430px; height: 100vh; overflow: hidden; }}
@@ -895,6 +962,13 @@ def render_studio_html(payload: dict) -> str:
       <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkFreeLookBar" /> Free-Look</label>
       <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkTrees" checked /> Trees</label>
       <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkProps" checked /> Objects</label>
+      <label style="display:flex;align-items:center;gap:3px;cursor:pointer;" title="Show lightweight crowd/crew/marshal markers"><input type="checkbox" id="chkPeople" checked /> People</label>
+      <label style="display:flex;align-items:center;gap:3px;cursor:pointer;" title="Overlay AIW centerline and track-edge lines in 3D"><input type="checkbox" id="chkAiw3d" /> AIW</label>
+      <select id="meshQuality" title="3D Render Quality" style="width:auto;padding:2px 5px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;">
+        <option value="low">Low</option>
+        <option value="med">Med</option>
+        <option value="high" selected>High</option>
+      </select>
       <input type="range" id="treeOpacity" min="0" max="100" value="50" style="width:54px;flex:none;" title="Tree Opacity" />
       <span id="treeOpVal">50%</span>
       <span id="meshStatus">Road preview</span>
@@ -1939,8 +2013,15 @@ function confirmCameraPoolLimit(targetType, delta = 1) {{
 function refreshHeaderAndSummary() {{
   const banner = document.getElementById("groupBanner");
   banner.className = `group-banner g${{ACTIVE_GROUP}}`;
-  document.getElementById("trackTitle").textContent = DATA.display_name || "Track Studio";
-  document.getElementById("srcPill").textContent = DATA.source_kind === "mas" ? "MAS (Safe Export)" : "Loose (Live + Backup)";
+  const titleText = (DATA && DATA.loaded && DATA.display_name) ? DATA.display_name : "Track Studio";
+  document.getElementById("trackTitle").textContent = titleText;
+  document.title = (DATA && DATA.loaded && DATA.display_name) ? `${{DATA.display_name}} — rF2 Camera Studio` : "rF2 Camera Studio";
+  const outPathLower = String((DATA && DATA.out_cam_path) || "").replace(/\\\\/g, "/").toLowerCase();
+  if (DATA.source_kind === "mas") {{
+    document.getElementById("srcPill").textContent = outPathLower.includes("/userdata/cameras/") ? "MAS → UserData\\\\Cameras" : "MAS (Safe Export)";
+  }} else {{
+    document.getElementById("srcPill").textContent = "Loose (Live + Backup)";
+  }}
   document.getElementById("activeGroupBadge").textContent = `ACTIVE: GROUP ${{ACTIVE_GROUP}}`;
   document.getElementById("trackLenSpan").textContent = `${{(DATA.track_len_m / 1000).toFixed(2)}} km`;
 
@@ -2596,33 +2677,8 @@ function draw(now = performance.now()) {{
     }}
   }}
 
-  const wpPts = DATA.track_wp_xyz;
-  const lrOff = DATA.track_wp_lr_off;
-  if (wpPts && lrOff && wpPts.length === lrOff.length && wpPts.length >= 3) {{
-    ctx.fillStyle = "#586370";
-    ctx.beginPath();
-    for (let i = 0; i < wpPts.length; i++) {{
-      const p = wpPts[i], o = lrOff[i];
-      const lenL = Math.hypot(o[0], o[1]);
-      const scL = lenL > 1e-4 ? (lenL + 0.5) / lenL : 1.0;
-      const [sx, sz] = w2s(p[0] + o[0] * scL, p[2] + o[1] * scL);
-      if (i === 0) ctx.moveTo(sx, sz); else ctx.lineTo(sx, sz);
-    }}
-    ctx.closePath();
-    for (let i = wpPts.length - 1; i >= 0; i--) {{
-      const p = wpPts[i], o = lrOff[i];
-      const lenR = Math.hypot(o[2], o[3]);
-      const scR = lenR > 1e-4 ? (lenR + 0.5) / lenR : 1.0;
-      const [sx, sz] = w2s(p[0] + o[2] * scR, p[2] + o[3] * scR);
-      if (i === wpPts.length - 1) ctx.moveTo(sx, sz); else ctx.lineTo(sx, sz);
-    }}
-    ctx.closePath();
-    ctx.fill("nonzero");
-  }}
-  ctx.lineWidth = (wpPts && lrOff && wpPts.length === lrOff.length && wpPts.length >= 3)
-    ? 1.6
-    : Math.max(1.8, Math.min(5, view.scale * 4));
-  ctx.strokeStyle = "#586370";
+  ctx.lineWidth = Math.max(1.5, Math.min(5, view.scale * 4));
+  ctx.strokeStyle = "#3b434d";
   ctx.beginPath();
   for (let i = 0; i < DATA.track_xyz.length; i++) {{
     const [sx, sz] = w2s(DATA.track_xyz[i][0], DATA.track_xyz[i][2]);
@@ -2847,8 +2903,8 @@ function draw(now = performance.now()) {{
 
   // Live full-circuit car marker
   if (circuitCarActive && circuitCarWpOverride !== null && DATA.track_wp_xyz && DATA.track_wp_xyz.length) {{
-    const cp = wpPoint(circuitCarWpOverride);
-    const cpAhead = wpPoint(circuitCarWpOverride + 1.0);
+    const cp = carPoint(circuitCarWpOverride);
+    const cpAhead = carPoint(circuitCarWpOverride + 1.0);
     const [cx, cz] = w2s(cp[0], cp[2]);
     const [ax, az] = w2s(cpAhead[0], cpAhead[2]);
     let hx = ax - cx, hz = az - cz;
@@ -3368,7 +3424,25 @@ const peekWrap = document.getElementById("peekContainer");
 const glCanvas = document.getElementById("glPeek");
 const gl = glCanvas.getContext("webgl", {{ antialias: true }});
 let glProg = null, locPos = -1, locCol = -1, locMvp = null, locAlpha = null;
-let gmtBuf = null, gmtOpaqueVerts = 0, treeBuf = null, gmtTreeVerts = 0, dynBuf = null;
+let locEye = null, locFogColor = null, locFogStart = null, locFogEnd = null;
+let gmtBuf = null, gmtOpaqueVerts = 0, fenceBuf = null, gmtFenceVerts = 0, treeBuf = null, gmtTreeVerts = 0, dynBuf = null;
+let currentMeshRadius = 1400.0;
+const MESH_QUALITY_RADII = {{ low: 750, med: 1100, high: 1400 }};
+const MESH_QUALITY_KEY = "rf2cam_mesh_quality";
+function getMeshQuality() {{
+  const el = document.getElementById("meshQuality");
+  const stored = (typeof localStorage !== "undefined" && localStorage.getItem(MESH_QUALITY_KEY)) || "high";
+  const q = (el ? el.value : stored).toLowerCase();
+  return MESH_QUALITY_RADII[q] ? q : "high";
+}}
+function parseMeshPayload(ab) {{
+  const dv = new DataView(ab);
+  const opaqueCnt = dv.getUint32(4, true);
+  const fenceCnt = dv.getUint32(8, true);
+  const treeCnt = dv.getUint32(12, true);
+  const bytes = new Uint8Array(ab, 16);
+  return {{ opaqueCnt, fenceCnt, treeCnt, bytes }};
+}}
 const meshCache = new Map();
 const MAX_MESH_CACHE = 64;
 const CIRCUIT_BASE_SPEED_MPS = 45.0;
@@ -3769,22 +3843,23 @@ async function prefetchGmtMeshForCam(c) {{
   if (!c || location.protocol === "file:") return;
   const useTrees = document.getElementById("chkTrees").checked ? 1 : 0;
   const useProps = document.getElementById("chkProps")?.checked ? 1 : 0;
-  const fullKey = `${{c.name}}_t${{useTrees}}_p${{useProps}}`;
+  const usePeople = document.getElementById("chkPeople")?.checked ? 1 : 0;
+  const quality = getMeshQuality();
+  const fullKey = `${{c.name}}_t${{useTrees}}_p${{useProps}}_c${{usePeople}}_q${{quality}}`;
   if (meshCache.has(fullKey) || meshPrefetchInFlight.has(fullKey)) return;
   meshPrefetchInFlight.add(fullKey);
   try {{
     const pos = getCameraWorldPos(c);
-    const meshR = (c.dy_r || 0) > 14 ? 1320 : 1230;
-    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}`;
+    const baseR = MESH_QUALITY_RADII[quality] || 1400;
+    const meshR = (c.dy_r || 0) > 14 ? Math.min(1600, baseR + 120) : baseR;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}&crowds=${{usePeople}}&quality=${{quality}}`;
     const resp = await fetch(url);
     if (!resp.ok) return;
     const ab = await resp.arrayBuffer();
-    const dv = new DataView(ab);
-    const opaqueCnt = dv.getUint32(0, true);
-    const treeCnt = dv.getUint32(4, true);
-    const floats = new Float32Array(ab, 8);
+    const entry = parseMeshPayload(ab);
+    entry.radius = meshR;
     if (meshCache.size >= MAX_MESH_CACHE) meshCache.delete(meshCache.keys().next().value);
-    meshCache.set(fullKey, {{ opaqueCnt, treeCnt, floats }});
+    meshCache.set(fullKey, entry);
   }} catch (_err) {{
   }} finally {{
     meshPrefetchInFlight.delete(fullKey);
@@ -3876,14 +3951,30 @@ if (gl) {{
     attribute vec3 a_pos;
     attribute vec3 a_col;
     uniform mat4 u_mvp;
+    uniform vec3 u_eye;
     varying vec3 v_col;
+    varying float v_dist;
     void main() {{
       vec3 p = vec3(a_pos.x, a_pos.y, -a_pos.z);
       gl_Position = u_mvp * vec4(p, 1.0);
       v_col = a_col;
+      v_dist = length(p - u_eye);
     }}
   `;
-  const fsSrc = `precision mediump float; uniform float u_alpha; varying vec3 v_col; void main() {{ gl_FragColor = vec4(v_col, u_alpha); }}`;
+  const fsSrc = `
+    precision mediump float;
+    uniform float u_alpha;
+    uniform vec3 u_fog_color;
+    uniform float u_fog_start;
+    uniform float u_fog_end;
+    varying vec3 v_col;
+    varying float v_dist;
+    void main() {{
+      float fog = smoothstep(u_fog_start, u_fog_end, v_dist);
+      vec3 rgb = mix(v_col, u_fog_color, fog);
+      gl_FragColor = vec4(rgb, u_alpha);
+    }}
+  `;
   const compile = (type, src) => {{
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s;
   }};
@@ -3896,7 +3987,12 @@ if (gl) {{
   locCol = gl.getAttribLocation(glProg, "a_col");
   locMvp = gl.getUniformLocation(glProg, "u_mvp");
   locAlpha = gl.getUniformLocation(glProg, "u_alpha");
+  locEye = gl.getUniformLocation(glProg, "u_eye");
+  locFogColor = gl.getUniformLocation(glProg, "u_fog_color");
+  locFogStart = gl.getUniformLocation(glProg, "u_fog_start");
+  locFogEnd = gl.getUniformLocation(glProg, "u_fog_end");
   gmtBuf = gl.createBuffer();
+  fenceBuf = gl.createBuffer();
   treeBuf = gl.createBuffer();
   dynBuf = gl.createBuffer();
   gl.enable(gl.DEPTH_TEST);
@@ -3945,6 +4041,18 @@ function wpPoint(wpFloat) {{
   const t = subF - Math.floor(subF);
   const p0 = DATA.track_xyz[i0], p1 = DATA.track_xyz[i1];
   return [p0[0]+(p1[0]-p0[0])*t, p0[1]+(p1[1]-p0[1])*t, p0[2]+(p1[2]-p0[2])*t];
+}}
+
+function carPoint(wpFloat) {{
+  if (DATA.track_fast_xyz && DATA.track_fast_xyz.length === N_WP && N_WP > 0) {{
+    const subF = ((wpFloat % N_WP) + N_WP) % N_WP;
+    const i0 = Math.floor(subF) % N_WP;
+    const i1 = (i0 + 1) % N_WP;
+    const t = subF - Math.floor(subF);
+    const p0 = DATA.track_fast_xyz[i0], p1 = DATA.track_fast_xyz[i1];
+    return [p0[0]+(p1[0]-p0[0])*t, p0[1]+(p1[1]-p0[1])*t, p0[2]+(p1[2]-p0[2])*t];
+  }}
+  return wpPoint(wpFloat);
 }}
 
 function pushQuad(out, a, b, c, d, col) {{
@@ -4013,32 +4121,94 @@ function buildRoadAndCarMesh(c, carWp, eyeW = null, pulse = 0.0) {{
   const out = [];
   if (!DATA.track_xyz || !DATA.track_xyz.length) return new Float32Array(0);
   const wstep = DATA.wp_step_m || 5.0;
-  const nSub = DATA.track_xyz.length;
-  const maxHalfSub = Math.max(1, Math.floor((nSub - 2) / 2));
-  const halfSub = Math.min(maxHalfSub, Math.floor(1260 / (wstep * STEP)));
   const activationPoint = getActivationPoints(c)[selectedActivationPointIdx] || getActivationPoints(c)[0];
   const midWp = activationPoint.act_wp;
-  const baseSub = Math.floor(midWp / STEP);
+  const hasTrueWidth = Boolean(
+    DATA.track_wp_xyz &&
+    DATA.track_wp_lr_off &&
+    DATA.track_wp_xyz.length === DATA.track_wp_lr_off.length &&
+    DATA.track_wp_xyz.length >= 3
+  );
 
-  for (let k = -halfSub; k < halfSub + 12; k++) {{
-    const i0 = ((baseSub + k) % nSub + nSub) % nSub;
-    const i1 = (i0 + 1) % nSub;
-    const p0 = DATA.track_xyz[i0], p1 = DATA.track_xyz[i1];
-    const tx = p1[0] - p0[0], tz = p1[2] - p0[2];
-    const tl = Math.hypot(tx, tz) || 1;
-    const lx = tz / tl, lz = -tx / tl;
-    const rw = 3.6, ew = 3.85, dy = 0.06;
-    const aL=[p0[0]+lx*rw,p0[1]+dy,p0[2]+lz*rw], aR=[p0[0]-lx*rw,p0[1]+dy,p0[2]-lz*rw];
-    const bL=[p1[0]+lx*rw,p1[1]+dy,p1[2]+lz*rw], bR=[p1[0]-lx*rw,p1[1]+dy,p1[2]-lz*rw];
-    pushQuad(out, aL, aR, bR, bL, [0.22, 0.23, 0.25]);
-    const wL0=[p0[0]+lx*ew,p0[1]+dy+0.02,p0[2]+lz*ew], wL1=[p1[0]+lx*ew,p1[1]+dy+0.02,p1[2]+lz*ew];
-    pushQuad(out, aL, wL0, wL1, bL, [0.85, 0.85, 0.85]);
-    const wR0=[p0[0]-lx*ew,p0[1]+dy+0.02,p0[2]-lz*ew], wR1=[p1[0]-lx*ew,p1[1]+dy+0.02,p1[2]-lz*ew];
-    pushQuad(out, wR0, aR, bR, wR1, [0.85, 0.85, 0.85]);
+  const drawAiw3d = gmtOpaqueVerts === 0 || Boolean(document.getElementById("chkAiw3d")?.checked);
+  if (drawAiw3d && hasTrueWidth) {{
+    const wpPts = DATA.track_wp_xyz;
+    const lrOff = DATA.track_wp_lr_off;
+    const nW = wpPts.length;
+    const wpStepStride = wstep < 3.0 ? 2 : 1;
+    const maxHalfWps = Math.max(1, Math.floor((nW - 2) / 2));
+    const halfWps = Math.min(maxHalfWps, Math.floor(1450.0 / Math.max(0.5, wstep)));
+    const dy = gmtOpaqueVerts === 0 ? 0.07 : 0.14;
+    const edgePt = (idx, isLeft, extraM) => {{
+      const p = wpPts[idx];
+      const o = lrOff[idx];
+      const ox = isLeft ? o[0] : o[2];
+      const oz = isLeft ? o[1] : o[3];
+      const len = Math.hypot(ox, oz);
+      const sc = len > 1e-4 ? (len + extraM) / len : 1.0;
+      return [p[0] + ox * sc, p[1] + dy, p[2] + oz * sc];
+    }};
+    for (let k = -halfWps; k < halfWps + 12; k += wpStepStride) {{
+      const i0 = ((midWp + k) % nW + nW) % nW;
+      const i1 = (i0 + wpStepStride) % nW;
+      const aL = edgePt(i0, true, 0.5), aR = edgePt(i0, false, 0.5);
+      const bL = edgePt(i1, true, 0.5), bR = edgePt(i1, false, 0.5);
+      if (gmtOpaqueVerts === 0) {{
+        pushQuad(out, aL, aR, bR, bL, [0.22, 0.23, 0.25]);
+        const wL0 = edgePt(i0, true, 0.78), wL1 = edgePt(i1, true, 0.78);
+        wL0[1] += 0.02; wL1[1] += 0.02;
+        pushQuad(out, aL, wL0, wL1, bL, [0.86, 0.86, 0.86]);
+        const wR0 = edgePt(i0, false, 0.78), wR1 = edgePt(i1, false, 0.78);
+        wR0[1] += 0.02; wR1[1] += 0.02;
+        pushQuad(out, wR0, aR, bR, wR1, [0.86, 0.86, 0.86]);
+      }} else {{
+        // Subtle AIW edge lines + centerline overlay on top of real GMT geometry
+        const wL0 = edgePt(i0, true, 0.68), wL1 = edgePt(i1, true, 0.68);
+        pushQuad(out, aL, wL0, wL1, bL, [0.92, 0.88, 0.35]);
+        const wR0 = edgePt(i0, false, 0.68), wR1 = edgePt(i1, false, 0.68);
+        pushQuad(out, wR0, aR, bR, wR1, [0.92, 0.88, 0.35]);
+        const c0 = wpPts[i0], c1 = wpPts[i1];
+        const tx = c1[0] - c0[0], tz = c1[2] - c0[2];
+        const tl = Math.hypot(tx, tz) || 1;
+        const nx = (tz / tl) * 0.11, nz = (-tx / tl) * 0.11;
+        pushQuad(
+          out,
+          [c0[0] + nx, c0[1] + dy, c0[2] + nz],
+          [c0[0] - nx, c0[1] + dy, c0[2] - nz],
+          [c1[0] - nx, c1[1] + dy, c1[2] - nz],
+          [c1[0] + nx, c1[1] + dy, c1[2] + nz],
+          [0.25, 0.78, 0.98]
+        );
+      }}
+    }}
+  }} else if (drawAiw3d) {{
+    const nSub = DATA.track_xyz.length;
+    const maxHalfSub = Math.max(1, Math.floor((nSub - 2) / 2));
+    const halfSub = Math.min(maxHalfSub, Math.floor(1260 / (wstep * STEP)));
+    const baseSub = Math.floor(midWp / STEP);
+
+    for (let k = -halfSub; k < halfSub + 12; k++) {{
+      const i0 = ((baseSub + k) % nSub + nSub) % nSub;
+      const i1 = (i0 + 1) % nSub;
+      const p0 = DATA.track_xyz[i0], p1 = DATA.track_xyz[i1];
+      const tx = p1[0] - p0[0], tz = p1[2] - p0[2];
+      const tl = Math.hypot(tx, tz) || 1;
+      const lx = tz / tl, lz = -tx / tl;
+      const rw = 3.6, ew = 3.85, dy = gmtOpaqueVerts === 0 ? 0.06 : 0.14;
+      const aL=[p0[0]+lx*rw,p0[1]+dy,p0[2]+lz*rw], aR=[p0[0]-lx*rw,p0[1]+dy,p0[2]-lz*rw];
+      const bL=[p1[0]+lx*rw,p1[1]+dy,p1[2]+lz*rw], bR=[p1[0]-lx*rw,p1[1]+dy,p1[2]-lz*rw];
+      if (gmtOpaqueVerts === 0) {{
+        pushQuad(out, aL, aR, bR, bL, [0.22, 0.23, 0.25]);
+      }}
+      const wL0=[p0[0]+lx*ew,p0[1]+dy+0.02,p0[2]+lz*ew], wL1=[p1[0]+lx*ew,p1[1]+dy+0.02,p1[2]+lz*ew];
+      pushQuad(out, aL, wL0, wL1, bL, gmtOpaqueVerts === 0 ? [0.85, 0.85, 0.85] : [0.92, 0.88, 0.35]);
+      const wR0=[p0[0]-lx*ew,p0[1]+dy+0.02,p0[2]-lz*ew], wR1=[p1[0]-lx*ew,p1[1]+dy+0.02,p1[2]-lz*ew];
+      pushQuad(out, wR0, aR, bR, wR1, gmtOpaqueVerts === 0 ? [0.85, 0.85, 0.85] : [0.92, 0.88, 0.35]);
+    }}
   }}
 
-  const cp = wpPoint(carWp);
-  const cpAhead = wpPoint(carWp + 1.0);
+  const cp = carPoint(carWp);
+  const cpAhead = carPoint(carWp + 1.0);
   let fx = cpAhead[0]-cp[0], fy = cpAhead[1]-cp[1], fz = cpAhead[2]-cp[2];
   const fl = Math.hypot(fx, fy, fz) || 1;
   fx /= fl; fy /= fl; fz /= fl;
@@ -4133,7 +4303,7 @@ function computeEyeAndTarget(c) {{
   const carWp = circuitCarWpOverride !== null
     ? circuitCarWpOverride
     : (segS + frac * Math.max(spanWps, 8)) % N_WP;
-  const carPos = wpPoint(carWp);
+  const carPos = carPoint(carWp);
   const cType = document.getElementById("ovType").value;
 
   const pathFrac = (circuitCarWpOverride !== null && circuitCamFracOverride !== null)
@@ -4215,6 +4385,12 @@ function renderPeek(now = performance.now()) {{
   gl.useProgram(glProg);
   gl.uniformMatrix4fv(locMvp, false, mvp);
   gl.uniform1f(locAlpha, 1.0);
+  if (locEye) gl.uniform3f(locEye, eyeGL[0], eyeGL[1], eyeGL[2]);
+  if (locFogColor) gl.uniform3f(locFogColor, 0.56, 0.72, 0.87);
+  const fogEnd = Math.max(300.0, currentMeshRadius * 1.02);
+  const fogStart = fogEnd * 0.50;
+  if (locFogStart) gl.uniform1f(locFogStart, fogStart);
+  if (locFogEnd) gl.uniform1f(locFogEnd, fogEnd);
 
   const drawBuf = (buf, nVerts) => {{
     if (!nVerts) return;
@@ -4226,78 +4402,111 @@ function renderPeek(now = performance.now()) {{
     gl.drawArrays(gl.TRIANGLES, 0, nVerts);
   }};
 
-  if (gmtOpaqueVerts > 0) drawBuf(gmtBuf, gmtOpaqueVerts);
+  const drawPackedBuf = (buf, nVerts) => {{
+    if (!nVerts) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(locCol);
+    gl.vertexAttribPointer(locCol, 3, gl.UNSIGNED_BYTE, true, 16, 12);
+    gl.drawArrays(gl.TRIANGLES, 0, nVerts);
+  }};
+
+  if (gmtOpaqueVerts > 0) drawPackedBuf(gmtBuf, gmtOpaqueVerts);
   const dyn = buildRoadAndCarMesh(c, carWp, eyeW, pulse);
   gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
   gl.bufferData(gl.ARRAY_BUFFER, dyn, gl.DYNAMIC_DRAW);
   drawBuf(dynBuf, dyn.length / 6);
 
   const treeAlpha = (parseFloat(document.getElementById("treeOpacity").value) || 0) / 100.0;
-  if (document.getElementById("chkTrees").checked && treeAlpha > 0 && gmtTreeVerts > 0) {{
+  const hasFences = gmtFenceVerts > 0;
+  const hasTrees = document.getElementById("chkTrees").checked && treeAlpha > 0 && gmtTreeVerts > 0;
+  if (hasFences || hasTrees) {{
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    gl.uniform1f(locAlpha, treeAlpha);
-    drawBuf(treeBuf, gmtTreeVerts);
+    if (hasFences) {{
+      gl.uniform1f(locAlpha, 0.25);
+      drawPackedBuf(fenceBuf, gmtFenceVerts);
+    }}
+    if (hasTrees) {{
+      gl.uniform1f(locAlpha, treeAlpha);
+      drawPackedBuf(treeBuf, gmtTreeVerts);
+    }}
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }}
+}}
+
+function formatMeshStatus(entry) {{
+  const total = entry.opaqueCnt + entry.fenceCnt + entry.treeCnt;
+  const parts = [`${{entry.treeCnt.toLocaleString()}} trees`];
+  if (entry.fenceCnt > 0) parts.push(`${{entry.fenceCnt.toLocaleString()}} fences`);
+  return `3D GMT: ${{total.toLocaleString()}} tris (${{parts.join(", ")}})`;
 }}
 
 async function loadLocalGmtMeshAt(pos, cacheKey) {{
   const statusEl = document.getElementById("meshStatus");
   const reqSeq = ++activeMeshReqSeq;
   if (location.protocol === "file:") {{
-    gmtOpaqueVerts = 0; gmtTreeVerts = 0;
+    gmtOpaqueVerts = 0; gmtFenceVerts = 0; gmtTreeVerts = 0;
     statusEl.textContent = "Road+car preview (use --serve for GMTs)";
     renderPeek();
     return;
   }}
   const useTrees = document.getElementById("chkTrees").checked ? 1 : 0;
   const useProps = document.getElementById("chkProps")?.checked ? 1 : 0;
-  const fullKey = `${{cacheKey}}_t${{useTrees}}_p${{useProps}}`;
+  const usePeople = document.getElementById("chkPeople")?.checked ? 1 : 0;
+  const quality = getMeshQuality();
+  const fullKey = `${{cacheKey}}_t${{useTrees}}_p${{useProps}}_c${{usePeople}}_q${{quality}}`;
   if (meshCache.has(fullKey)) {{
     const entry = meshCache.get(fullKey);
-    uploadGmt(entry.opaqueCnt, entry.treeCnt, entry.floats);
+    currentMeshRadius = entry.radius || MESH_QUALITY_RADII[quality] || 1400;
+    uploadGmt(entry);
     lastMeshEye = [...pos];
-    statusEl.textContent = `3D GMT: ${{(entry.opaqueCnt + entry.treeCnt).toLocaleString()}} tris (${{entry.treeCnt.toLocaleString()}} trees)`;
+    statusEl.textContent = formatMeshStatus(entry);
     renderPeek();
     return;
   }}
   statusEl.textContent = "Loading 3D GMT...";
   try {{
-    const meshR = (cams[selectedIdx]?.dy_r || 0) > 14 ? 1320 : 1230;
-    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}`;
+    const baseR = MESH_QUALITY_RADII[quality] || 1400;
+    const meshR = (cams[selectedIdx]?.dy_r || 0) > 14 ? Math.min(1600, baseR + 120) : baseR;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}&crowds=${{usePeople}}&quality=${{quality}}`;
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(resp.status);
     const ab = await resp.arrayBuffer();
-    const dv = new DataView(ab);
-    const opaqueCnt = dv.getUint32(0, true);
-    const treeCnt = dv.getUint32(4, true);
-    const floats = new Float32Array(ab, 8);
+    const entry = parseMeshPayload(ab);
+    entry.radius = meshR;
     if (meshCache.size >= MAX_MESH_CACHE) meshCache.delete(meshCache.keys().next().value);
-    meshCache.set(fullKey, {{ opaqueCnt, treeCnt, floats }});
+    meshCache.set(fullKey, entry);
     if (reqSeq !== activeMeshReqSeq) return;
-    uploadGmt(opaqueCnt, treeCnt, floats);
+    currentMeshRadius = meshR;
+    uploadGmt(entry);
     lastMeshEye = [...pos];
-    statusEl.textContent = `3D GMT: ${{(opaqueCnt + treeCnt).toLocaleString()}} tris (${{treeCnt.toLocaleString()}} trees)`;
+    statusEl.textContent = formatMeshStatus(entry);
   }} catch (_err) {{
     if (reqSeq !== activeMeshReqSeq) return;
-    gmtOpaqueVerts = 0; gmtTreeVerts = 0;
+    gmtOpaqueVerts = 0; gmtFenceVerts = 0; gmtTreeVerts = 0;
     statusEl.textContent = "Road+car preview (mesh API offline)";
   }}
   renderPeek();
 }}
 
-function uploadGmt(opaqueCnt, treeCnt, floats) {{
+function uploadGmt(entry) {{
   if (!gl) return;
-  const split = opaqueCnt * 18;
+  const {{ opaqueCnt, fenceCnt, treeCnt, bytes }} = entry;
+  const fenceStart = opaqueCnt * 48;
+  const treeStart = fenceStart + fenceCnt * 48;
   gmtOpaqueVerts = opaqueCnt * 3;
+  gmtFenceVerts = fenceCnt * 3;
   gmtTreeVerts = treeCnt * 3;
   gl.bindBuffer(gl.ARRAY_BUFFER, gmtBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, floats.subarray(0, split), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes.subarray(0, fenceStart), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, fenceBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes.subarray(fenceStart, treeStart), gl.STATIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, treeBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, floats.subarray(split), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes.subarray(treeStart), gl.STATIC_DRAW);
 }}
 
 // Fullscreen + WASD + Q/E + Shift/Ctrl Free-Cam Loop
@@ -5811,6 +6020,7 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
     }}
   }}
   try {{ localStorage.removeItem(offlineDraftKey(ACTIVE_GROUP)); }} catch (_e) {{}}
+  DATA.out_cam_path = res.saved_path || DATA.out_cam_path;
   updateSwapRisk();
   resetGroupHistory(ACTIVE_GROUP, true);
   refreshHeaderAndSummary();
@@ -5821,9 +6031,45 @@ document.getElementById("btnApplyCam").addEventListener("click", async () => {{
   const swapCnt = aud.swap_risk_camera_count ?? 0;
   const swapHtml = swapCnt > 0 ? `<span style="color:#f85149;">Swap risk=${{swapCnt}}</span>` : `Swap risk=0`;
   const grpSummary = appliedGroups.length > 1 ? ` · Groups ${{appliedGroups.map(g => 'G' + g).join('+')}}` : "";
+  let customCamHtml = "";
+  if (res.mode === "userdata_cameras" && res.custom_cameras) {{
+    if (res.custom_cameras.enabled === false) {{
+      customCamHtml = `<br><span id="customCamWarn" style="color:#e3b341;">Warning: rF2 has "Broadcast Custom Cameras" disabled in player.json. <button class="btn" id="btnEnableCustomCams" style="margin-left:6px;padding:1px 7px;font-size:11px;">Enable in player.json</button></span>`;
+    }} else if (res.custom_cameras.exists === false) {{
+      customCamHtml = `<br><span style="color:#8b949e;">Note: ensure "Broadcast Custom Cameras": true in UserData\\\\player\\\\player.json for rF2 to load it.</span>`;
+    }}
+  }}
   document.getElementById("ovCount").innerHTML =
     `<span style="color:#3fb950;">Saved (${{res.mode}}${{grpSummary}}): ${{res.saved_path}}</span><br>` +
-    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}} · ${{swapHtml}}`;
+    `Total=${{aud.total_cams}} · Flightpaths=${{aud.flightpath_count}} · AutoZoom=${{aud.autozoom_enabled_count ?? 0}} · Center missed=${{cLine.missed ?? 0}} · ${{swapHtml}}` +
+    customCamHtml;
+  const enableBtn = document.getElementById("btnEnableCustomCams");
+  if (enableBtn) {{
+    enableBtn.addEventListener("click", async () => {{
+      enableBtn.disabled = true;
+      enableBtn.textContent = "Enabling...";
+      try {{
+        const er = await fetch("/api/enable-custom-cameras", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: "{{}}",
+        }});
+        const eres = await er.json();
+        const warnEl = document.getElementById("customCamWarn");
+        if (!er.ok || !eres.ok) {{
+          if (warnEl) warnEl.textContent = `Could not update player.json: ${{eres.error || er.status}}`;
+          return;
+        }}
+        if (warnEl) {{
+          warnEl.style.color = "#3fb950";
+          warnEl.textContent = `"Broadcast Custom Cameras" enabled in player.json (restart rF2 if running).`;
+        }}
+      }} catch (err) {{
+        const warnEl = document.getElementById("customCamWarn");
+        if (warnEl) warnEl.textContent = `Could not update player.json: ${{err}}`;
+      }}
+    }});
+  }}
 }});
 
 function setDrawMode(on) {{
@@ -6029,6 +6275,23 @@ document.getElementById("chkProps").addEventListener("change", () => {{
   if (cams[selectedIdx]) loadLocalGmtMeshAt(getCameraWorldPos(cams[selectedIdx]), cams[selectedIdx].name);
   else if (DATA.track_xyz && DATA.track_xyz.length) loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
 }});
+document.getElementById("chkPeople")?.addEventListener("change", () => {{
+  if (cams[selectedIdx]) loadLocalGmtMeshAt(getCameraWorldPos(cams[selectedIdx]), cams[selectedIdx].name);
+  else if (DATA.track_xyz && DATA.track_xyz.length) loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
+}});
+document.getElementById("chkAiw3d")?.addEventListener("change", () => renderPeek());
+const meshQualityEl = document.getElementById("meshQuality");
+if (meshQualityEl) {{
+  const savedQ = ((typeof localStorage !== "undefined" && localStorage.getItem(MESH_QUALITY_KEY)) || "high").toLowerCase();
+  if (MESH_QUALITY_RADII[savedQ]) meshQualityEl.value = savedQ;
+  meshQualityEl.addEventListener("change", () => {{
+    if (typeof localStorage !== "undefined") localStorage.setItem(MESH_QUALITY_KEY, meshQualityEl.value);
+    meshCache.clear();
+    meshPrefetchInFlight.clear();
+    if (cams[selectedIdx]) loadLocalGmtMeshAt(getCameraWorldPos(cams[selectedIdx]), cams[selectedIdx].name);
+    else if (DATA.track_xyz && DATA.track_xyz.length) loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
+  }});
+}}
 document.getElementById("treeOpacity").addEventListener("input", e => {{
   document.getElementById("treeOpVal").textContent = `${{e.target.value}}%`;
   renderPeek();
@@ -6252,6 +6515,7 @@ document.getElementById("btnStopServer").addEventListener("click", async () => {
     await fetch("/api/shutdown", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}" }});
   }} catch (_e) {{}}
   document.getElementById("trackTitle").textContent = "Server Stopped — You can close this tab";
+  document.title = "Server Stopped — rF2 Camera Studio";
   document.getElementById("ovCount").textContent = "Server stopped cleanly.";
 }});
 
@@ -6552,6 +6816,7 @@ function hydrateTrackPayload(payload) {{
   meshPrefetchInFlight.clear();
   lastMeshEye = null;
   gmtOpaqueVerts = 0;
+  gmtFenceVerts = 0;
   gmtTreeVerts = 0;
   stopCircuitPlayback();
   stopPerCamPlay();
@@ -6692,34 +6957,48 @@ if (!DATA.loaded && location.protocol !== "file:") {{
     return html
 
 
+def default_cache_root() -> Path:
+    """Return the persistent cache directory next to the executable when frozen, or ./cache."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "cache"
+    return Path("cache")
+
+
 def browse_folder_native(initial_dir: str | None = None) -> str:
     """Open a native OS folder picker dialog in a child process and return the chosen directory path."""
-    tk_script = (
-        "import sys, tkinter as tk; from tkinter import filedialog; "
-        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
-        "init_d = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None; "
-        "p = filedialog.askdirectory(initialdir=init_d, title='Select rFactor 2 Track Folder'); "
-        "r.destroy(); print(p or '')"
-    )
-    try:
-        res = subprocess.run(
-            [sys.executable, "-c", tk_script, initial_dir or ""],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
+    if not getattr(sys, "frozen", False):
+        tk_script = (
+            "import sys, tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "init_d = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None; "
+            "p = filedialog.askdirectory(initialdir=init_d, title='Select rFactor 2 Track Folder'); "
+            "r.destroy(); print(p or '')"
         )
-        if res.returncode == 0:
-            return res.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", tk_script, initial_dir or ""],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     ps_script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
         "$d.Description = 'Select rFactor 2 Track Folder'; "
+        "if ($env:RF2_PICKER_INIT_DIR -and (Test-Path $env:RF2_PICKER_INIT_DIR)) { $d.SelectedPath = $env:RF2_PICKER_INIT_DIR }; "
         "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
     )
+    env = os.environ.copy()
+    if initial_dir:
+        env["RF2_PICKER_INIT_DIR"] = initial_dir
+    else:
+        env.pop("RF2_PICKER_INIT_DIR", None)
     try:
         res2 = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
@@ -6727,6 +7006,7 @@ def browse_folder_native(initial_dir: str | None = None) -> str:
             text=True,
             timeout=180,
             check=False,
+            env=env,
         )
         if res2.returncode == 0:
             return res2.stdout.strip()
@@ -6753,8 +7033,9 @@ class ViewerSession:
         g1_positions: np.ndarray | None = None,
         rf2_root: Path | None = None,
         modmgr_exe: Path | None = None,
-        cache_root: Path = Path("cache"),
+        cache_root: Path | None = None,
     ) -> None:
+        cache_root = default_cache_root() if cache_root is None else cache_root
         self.lock = threading.Lock()
         self.html_path = html_path
         self.geom = geom
@@ -6815,6 +7096,15 @@ class ViewerSession:
             mm = rf2_tracks.find_modmgr_exe(self.rf2_root)
             if mm is not None:
                 return mm
+        return None
+
+    def _effective_rf2_root(self) -> Path | None:
+        if self.layout is not None:
+            from_layout = rf2_tracks.resolve_rf2_root_from_path(self.layout.root_dir)
+            if from_layout is not None:
+                return from_layout
+        if self.rf2_root is not None and rf2_tracks.is_rf2_install_root(self.rf2_root):
+            return self.rf2_root.resolve()
         return None
 
     def _draft_file_path(self) -> Path | None:
@@ -6965,6 +7255,9 @@ class ViewerSession:
                 "track_xyz": np.round(pts_sub, 2).tolist(),
                 "track_wp_xyz": np.round(self.track.pts, 2).tolist(),
                 "track_wp_lr_off": np.round(cam_gen.compute_track_edge_offsets(self.track), 2).tolist(),
+                "track_fast_xyz": np.round(
+                    self.track.fast_pts if getattr(self.track, "fast_pts", None) is not None else self.track.pts, 2
+                ).tolist(),
                 "track_s": np.round(self.track.s, 3).tolist(),
                 "track_hp": hp_sub.astype(int).tolist(),
                 "sectors": self.custom_sectors or cam_gen.get_track_timing_sectors(self.track),
@@ -7063,7 +7356,11 @@ class ViewerSession:
                 self.village_mask = None
                 self.g1_positions = g1_world
                 self.active_group = int(group)
-                self.out_cam_path = layout.default_out_cam
+                if layout.source_kind == "mas":
+                    ud_cam = rf2_tracks.resolve_userdata_cameras_cam_path(layout, self.rf2_root)
+                    self.out_cam_path = ud_cam if ud_cam is not None else layout.default_out_cam
+                else:
+                    self.out_cam_path = layout.default_out_cam
                 self.cand_cache_path = cand_cache
                 self.group_cams = {}
                 self.group_overrides = {}
@@ -7633,10 +7930,17 @@ class ViewerSession:
 
             src_cam = self.out_cam_path if self.out_cam_path.exists() else (self.layout.cam_path if self.layout else None)
             if self.layout and self.layout.source_kind == "mas":
-                mode = "mas_export"
                 export_dir = self.layout.cache_dir / "export"
                 backup_dir = export_dir / "_backups"
-                dest_cam = export_dir / f"{self.layout.scn_path.stem}.cam"
+                ud_cam = rf2_tracks.resolve_userdata_cameras_cam_path(self.layout, self.rf2_root)
+                if ud_cam is not None:
+                    mode = "userdata_cameras"
+                    dest_cam = ud_cam
+                    dest_cam.parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    mode = "mas_export"
+                    cam_filename = self.layout.cam_path.name if self.layout.cam_path is not None else f"{self.layout.scn_path.stem}.cam"
+                    dest_cam = export_dir / cam_filename
             else:
                 mode = "loose"
                 backup_dir = (self.layout.root_dir / "_backups") if self.layout else (self.out_cam_path.parent / "_backups")
@@ -7646,7 +7950,7 @@ class ViewerSession:
             ov_path: Path | None = None
             fresh_by_group: dict[int, list[dict]] = {}
             for idx, (g, placed_list, ov_map) in enumerate(prepared):
-                if mode == "mas_export":
+                if mode in ("mas_export", "userdata_cameras"):
                     cur_ov_path = self.layout.cache_dir / "export" / f"{self.layout.slug}_group{g}_overrides.json"
                     cur_ov_path.parent.mkdir(parents=True, exist_ok=True)
                     cur_ov_path.write_text(json.dumps({"cameras": ov_map}, indent=2), encoding="utf-8")
@@ -7689,6 +7993,11 @@ class ViewerSession:
                 active_fresh_cams = self._load_group_if_needed(active_group)
             all_groups = self._load_all_groups()
 
+            custom_cameras = (
+                rf2_tracks.get_broadcast_custom_cameras_status(self._effective_rf2_root())
+                if mode == "userdata_cameras"
+                else None
+            )
             self.group_counts = self._compute_group_counts()
             return {
                 "ok": True,
@@ -7696,6 +8005,7 @@ class ViewerSession:
                 "saved_path": str(dest_cam),
                 "backup_path": str(backup_path) if backup_path else None,
                 "overrides_path": str(ov_path) if ov_path else None,
+                "custom_cameras": custom_cameras,
                 "audit": active_audit,
                 "audits": audits,
                 "applied_groups": sorted(g for g, _, _ in prepared),
@@ -7704,6 +8014,12 @@ class ViewerSession:
                 "group_counts": self.group_counts,
                 **self._draft_meta_for_group(active_group),
             }
+
+    def enable_broadcast_custom_cameras(self) -> dict:
+        root = self._effective_rf2_root()
+        if root is None:
+            raise RuntimeError("No rFactor 2 installation directory configured.")
+        return rf2_tracks.set_broadcast_custom_cameras(root, True)
 
     def resolve_swaps(self, payload: dict) -> dict:
         from rf2camtool import cam_gen
@@ -7856,14 +8172,28 @@ def create_viewer_server(
                     r = min(1600.0, max(50.0, float(qs.get("r", ["1230"])[0])))
                     trees = qs.get("trees", ["1"])[0] not in ("0", "false", "False")
                     props = qs.get("props", ["1"])[0] not in ("0", "false", "False")
+                    crowds = qs.get("crowds", ["1"])[0] not in ("0", "false", "False")
                 except (KeyError, ValueError):
                     self.send_error(HTTPStatus.BAD_REQUEST, "Missing/invalid x, y, z")
                     return
                 cur_geom = active_session.geom
+                quality = qs.get("quality", ["high"])[0].lower()
+                if quality not in MESH_QUALITY_PRESETS:
+                    quality = "high"
                 payload = (
-                    extract_local_gmt_mesh(cur_geom, x, y, z, radius=r, include_trees=trees, include_props=props)
+                    extract_local_gmt_mesh(
+                        cur_geom,
+                        x,
+                        y,
+                        z,
+                        radius=r if "r" in qs else None,
+                        include_trees=trees,
+                        include_props=props,
+                        include_crowds=crowds,
+                        quality=quality,
+                    )
                     if cur_geom is not None
-                    else struct.pack("<2I", 0, 0)
+                    else struct.pack("<4I", RFM2_MAGIC, 0, 0, 0)
                 )
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -7924,6 +8254,10 @@ def create_viewer_server(
                     res = active_session.apply(body)
                     self._send_json(res)
                     return
+                if parsed.path == "/api/enable-custom-cameras":
+                    res = active_session.enable_broadcast_custom_cameras()
+                    self._send_json(res)
+                    return
                 if parsed.path == "/api/save-draft":
                     res = active_session.save_draft(body)
                     self._send_json(res)
@@ -7979,7 +8313,7 @@ def main() -> int:
         active_group=args.group,
         rf2_root=args.rf2_root,
         modmgr_exe=args.modmgr,
-        cache_root=Path("cache"),
+        cache_root=default_cache_root(),
     )
 
     if args.track:
@@ -7997,7 +8331,7 @@ def main() -> int:
             active_group=args.group,
             rf2_root=args.rf2_root,
             modmgr_exe=args.modmgr,
-            cache_root=Path("cache"),
+            cache_root=default_cache_root(),
         )
 
     srv = create_viewer_server(html_path, geom, host=args.host, port=args.port, session=session)

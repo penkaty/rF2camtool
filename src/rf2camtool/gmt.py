@@ -17,7 +17,7 @@ import numpy as np
 
 CELL_SIZE = 25.0
 KEY_BIAS = 100_000
-GEOM_CACHE_VERSION = 4
+GEOM_CACHE_VERSION = 6
 
 DEFAULT_GROUND_RE = re.compile(
     r"^(?:racesurface|terrain|vis[-_]?terrain|ground|track_?surface|road|asphalt|gravel|infield|grass|kerb|curb)",
@@ -26,7 +26,12 @@ DEFAULT_GROUND_RE = re.compile(
 DEFAULT_OCCLUDER_RE = re.compile(
     r"(?:^|[_\-\s])(?:bldg|build\w*|house\w*|wall\w*|barrier\w*|armco\w*|guardrail\w*|tirewall\w*|tyrewall\w*|"
     r"pit\w*|garage\w*|grandstand\w*|tribun\w*|bridge\w*|tower\w*|tent\w*|booth\w*|stand\w*|paddock\w*|"
-    r"shed\w*|barn\w*|church\w*|castle\w*|tunnel\w*|fence\w*|gantry\w*|cmwall\w*|safetyfence\w*)",
+    r"shed\w*|barn\w*|church\w*|castle\w*|tunnel\w*|gantry\w*|cmwall\w*)",
+    re.I,
+)
+DEFAULT_FENCE_RE = re.compile(
+    r"(?:^|[_\-\s])(?:fence\w*|safetyfence\w*|catchfence\w*|wirefence\w*|chainlink\w*|"
+    r"mesh_?barrier\w*|netting\w*|railing\w*|handrail\w*|grate\w*|guard_?fence\w*|debris_?fence\w*)",
     re.I,
 )
 DEFAULT_TREE_RE = re.compile(
@@ -34,7 +39,50 @@ DEFAULT_TREE_RE = re.compile(
     r"pine\w*|oak\w*|palm\w*|olive\w*|cypress\w*|veg(?:etation)?|flora\w*|bb_?tree\w*)",
     re.I,
 )
-DEFAULT_CROWD_RE = re.compile(r"(?:^|[_\-\s])(?:crowd\w*|spectator\w*|marshal\w*|flagman\w*)", re.I)
+DEFAULT_CROWD_RE = re.compile(
+    r"(?:^|[_\-\s])(?:crowd\w*|spectator\w*|marshal\w*|flagman\w*|flagger\w*|"
+    r"starterworker\w*|cornerworker\w*|pitworker\w*|pitofficial\w*|pitcrew\w*|"
+    r"teammember\w*|pit_?man\w*|pit_?men\w*|crew\w*|camman\w*|cameraman\w*|"
+    r"camfotomen\w*|fotograf\w*|photographer\w*|people\w*|person\w*|mechanic\w*|official\w*)",
+    re.I,
+)
+ANIM_PEOPLE_RE = re.compile(r"\bAnimFile\s*=\s*[^\s]*(?:cw_|sw_|flag|crowd|crew|marshal|worker)", re.I)
+
+SURF_GRASS = 0
+SURF_ASPHALT = 1
+SURF_KERB = 2
+SURF_GRAVEL = 3
+SURF_PAINT = 4
+SURF_WATER = 5
+SURF_CONCRETE = 6
+
+_SURF_WATER_RE = re.compile(r"(?:water|lake|river|pond|sea|ocean)", re.I)
+_SURF_PAINT_RE = re.compile(r"(?:whiteline|paint|stripe|roadmark|marking|gridline)", re.I)
+_SURF_KERB_RE = re.compile(r"(?:rmbl|rumbl|kerb|curb)", re.I)
+_SURF_GRAVEL_RE = re.compile(r"(?:grvl|gravel|sand|dirt|soil|mud|bunker|trap)", re.I)
+_SURF_CONCRETE_RE = re.compile(r"(?:pit|cnc|conc|safe|runoff|paddock|side\d*|verge|walk|apron)", re.I)
+_SURF_ASPHALT_RE = re.compile(r"(?:road|asph|tarmac|racesurface|track_?surface|pave|street)", re.I)
+
+
+def classify_surface_material(mat_name: str, fallback_name: str = "") -> int:
+    """Map a GMT3 material name (or mesh filename fallback) to a surface ID."""
+    for cand in (mat_name, fallback_name):
+        s = (cand or "").strip()
+        if not s:
+            continue
+        if _SURF_WATER_RE.search(s):
+            return SURF_WATER
+        if _SURF_PAINT_RE.search(s):
+            return SURF_PAINT
+        if _SURF_KERB_RE.search(s):
+            return SURF_KERB
+        if _SURF_GRAVEL_RE.search(s):
+            return SURF_GRAVEL
+        if _SURF_CONCRETE_RE.search(s):
+            return SURF_CONCRETE
+        if _SURF_ASPHALT_RE.search(s):
+            return SURF_ASPHALT
+    return SURF_GRASS
 
 SKIP_INSTANCE_RE = re.compile(
     r"^(?:invisible|xpit|xsector|xfinish|sky|horizon|trackmain_al)",
@@ -58,29 +106,56 @@ def read_gmt_bbox(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.array(vals[:3], dtype=np.float32), np.array(vals[3:], dtype=np.float32)
 
 
-def _parse_gmt_submeshes(data: bytes, nv: int, ni: int) -> list[tuple[int, int, int, int]]:
-    """Parse GMT3 submesh table (if valid) into (s_nv, s_ni, base_v, base_i) records."""
+def _parse_gmt_submeshes_with_mats(data: bytes, nv: int, ni: int) -> list[tuple[int, int, int, int, int]]:
+    """Parse GMT3 submesh table (if valid) into (s_nv, s_ni, base_v, base_i, mat_idx) records."""
     nsub = struct.unpack_from("<I", data, 332)[0]
     table_off = 888
     rec_stride = 156
     if nsub < 1 or table_off + nsub * rec_stride > len(data):
         return []
 
-    submeshes: list[tuple[int, int, int, int]] = []
+    submeshes: list[tuple[int, int, int, int, int]] = []
     sum_nv = 0
     sum_ni = 0
     for s in range(nsub):
         w = struct.unpack_from("<10I", data, table_off + s * rec_stride)
-        s_nv, s_ni, base_v, base_i = w[1], w[3], w[6], w[8]
+        s_nv, s_ni, base_v, base_i, mat_idx = w[1], w[3], w[6], w[8], w[9]
         if base_v + s_nv > nv or base_i + s_ni > ni or (s_ni % 3) != 0:
             return []
-        submeshes.append((s_nv, s_ni, base_v, base_i))
+        submeshes.append((s_nv, s_ni, base_v, base_i, mat_idx))
         sum_nv += s_nv
         sum_ni += s_ni
 
     if sum_nv != nv or sum_ni != ni:
         return []
     return submeshes
+
+
+def _parse_gmt_submeshes(data: bytes, nv: int, ni: int) -> list[tuple[int, int, int, int]]:
+    """Parse GMT3 submesh table (if valid) into (s_nv, s_ni, base_v, base_i) records."""
+    return [(a, b, c, d) for a, b, c, d, _m in _parse_gmt_submeshes_with_mats(data, nv, ni)]
+
+
+def _parse_gmt_material_names(data: bytes, end_off: int) -> list[str]:
+    """Read GMT3 material names from the trailing material table after `end_off`."""
+    if end_off <= 0 or end_off + 4 > len(data):
+        return []
+    tail = data[end_off:]
+    nmat = struct.unpack_from("<I", tail, 0)[0]
+    if nmat == 0 or nmat > 512:
+        return []
+    names: list[str] = []
+    off = 4
+    for _ in range(nmat):
+        if off + 260 > len(tail):
+            break
+        name = tail[off : off + 64].split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+        ntex = struct.unpack_from("<I", tail, off + 256)[0]
+        if ntex > 64:
+            break
+        names.append(name)
+        off += 260 + ntex * 180
+    return names
 
 
 def _read_gmt_raw_buffers_with_layout(
@@ -208,22 +283,105 @@ def read_gmt_mesh(path: Path, pos_offset: np.ndarray | None = None) -> tuple[np.
     return verts, tris
 
 
+def read_gmt_mesh_with_surfaces(
+    path: Path, pos_offset: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decode GMT3 mesh plus per-triangle surface material IDs from submesh/material tables."""
+    data, v_raw, tris, _stride, _vs, _is, _isz, end_off, nv, ni, _subs = _read_gmt_raw_buffers_with_layout(path)
+    if v_raw.size == 0 or tris.size == 0:
+        return (
+            np.empty((0, 3), dtype=np.float32),
+            np.empty((0, 3), dtype=np.int32),
+            np.empty(0, dtype=np.uint8),
+        )
+    verts = np.ascontiguousarray(v_raw[:, :3], dtype=np.float32)
+    if pos_offset is not None and np.any(pos_offset != 0):
+        verts = verts + pos_offset.astype(np.float32)[None, :]
+
+    fallback_surf = classify_surface_material(path.stem)
+    surf_ids = np.full(len(tris), fallback_surf, dtype=np.uint8)
+    mat_names = _parse_gmt_material_names(data, end_off)
+    if mat_names:
+        sub_mats = _parse_gmt_submeshes_with_mats(data, nv, ni)
+        if sub_mats:
+            for _snv, s_ni, _bv, base_i, mat_idx in sub_mats:
+                if s_ni <= 0:
+                    continue
+                t0 = base_i // 3
+                t1 = min(len(tris), (base_i + s_ni) // 3)
+                if t1 > t0 and 0 <= mat_idx < len(mat_names):
+                    surf_ids[t0:t1] = classify_surface_material(mat_names[mat_idx], path.stem)
+        else:
+            surf_ids.fill(classify_surface_material(mat_names[0], path.stem))
+    return verts, tris, surf_ids
+
+
+def _cluster_decimate_mesh(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    max_tris: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reduce triangle count via 3D vertex-grid clustering so connected meshes stay intact."""
+    if len(tris) <= max_tris or len(verts) == 0:
+        return verts, tris
+
+    bmin = verts.min(axis=0)
+    bmax = verts.max(axis=0)
+    diag = float(np.linalg.norm(bmax - bmin))
+    if diag <= 1e-4:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+
+    n_cells = max(4, int(round(math.sqrt(max(1, max_tris)) * 1.4)))
+    cur_verts, cur_tris = verts, tris
+    for _ in range(6):
+        cell_sz = max(diag / max(4, n_cells), 1e-4)
+        q = np.floor((verts - bmin[None, :]) / cell_sz).astype(np.int64)
+        _, inv = np.unique(q, axis=0, return_inverse=True)
+        n_clust = int(inv.max()) + 1
+        counts = np.bincount(inv, minlength=n_clust).astype(np.float32)
+        wx = np.bincount(inv, weights=verts[:, 0], minlength=n_clust) / np.maximum(counts, 1.0)
+        wy = np.bincount(inv, weights=verts[:, 1], minlength=n_clust) / np.maximum(counts, 1.0)
+        wz = np.bincount(inv, weights=verts[:, 2], minlength=n_clust) / np.maximum(counts, 1.0)
+        w_verts = np.column_stack([wx, wy, wz]).astype(np.float32)
+
+        remapped = inv[tris]
+        non_deg = (
+            (remapped[:, 0] != remapped[:, 1])
+            & (remapped[:, 1] != remapped[:, 2])
+            & (remapped[:, 0] != remapped[:, 2])
+        )
+        remapped = remapped[non_deg]
+        if len(remapped) == 0:
+            break
+
+        tri_keys = np.sort(remapped, axis=1)
+        _, uniq_idx = np.unique(tri_keys, axis=0, return_index=True)
+        remapped = np.ascontiguousarray(remapped[np.sort(uniq_idx)], dtype=np.int32)
+
+        cur_verts, cur_tris = w_verts, remapped
+        if len(cur_tris) <= max_tris or n_cells <= 4:
+            break
+        n_cells = max(4, int(n_cells * 0.72))
+
+    if len(cur_tris) > 0:
+        uniq_v, v_inv = np.unique(cur_tris, return_inverse=True)
+        cur_verts = np.ascontiguousarray(cur_verts[uniq_v], dtype=np.float32)
+        cur_tris = np.ascontiguousarray(v_inv.reshape(-1, 3), dtype=np.int32)
+    return cur_verts, cur_tris
+
+
 def read_gmt_simplified_mesh(
     path: Path,
     pos_offset: np.ndarray | None = None,
     *,
-    max_tris: int = 320,
+    max_tris: int = 1200,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Decode and stride-decimate a GMT3 mesh into a compact non-degenerate triangle soup."""
+    """Decode and vertex-cluster-decimate a GMT3 mesh into a compact non-degenerate mesh."""
     verts, tris = read_gmt_mesh(path, pos_offset=pos_offset)
     if len(verts) == 0 or len(tris) == 0:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
 
     orig_tri_count = len(tris)
-    if len(tris) > max_tris * 2:
-        step = max(1, len(tris) // (max_tris * 2))
-        tris = tris[::step]
-
     v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
     areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
     keep = areas >= 1e-4
@@ -232,10 +390,8 @@ def read_gmt_simplified_mesh(
     tris = tris[keep]
 
     if len(tris) > max_tris:
-        step = max(1, len(tris) // max_tris)
-        tris = tris[::step][:max_tris]
-
-    if len(tris) < orig_tri_count:
+        verts, tris = _cluster_decimate_mesh(verts, tris, max_tris)
+    elif len(tris) < orig_tri_count:
         uniq_v, inv = np.unique(tris, return_inverse=True)
         verts = np.ascontiguousarray(verts[uniq_v], dtype=np.float32)
         tris = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.int32)
@@ -266,8 +422,7 @@ def read_gmt_tree_data(
 
     if not is_billboard:
         if len(tris) > max_tris:
-            step = max(1, len(tris) // max_tris)
-            tris = np.ascontiguousarray(tris[::step][:max_tris], dtype=np.int32)
+            verts, tris = _cluster_decimate_mesh(verts, tris, max_tris)
         return verts, tris, empty_b
 
     # Collapsed camera-facing quads: group by rounded XYZ anchor and extract real (half_w, height)
@@ -352,10 +507,11 @@ def classify_scn_meshes(
     *,
     ground_re: re.Pattern[str] = DEFAULT_GROUND_RE,
     occluder_re: re.Pattern[str] = DEFAULT_OCCLUDER_RE,
+    fence_re: re.Pattern[str] = DEFAULT_FENCE_RE,
     tree_re: re.Pattern[str] = DEFAULT_TREE_RE,
     crowd_re: re.Pattern[str] = DEFAULT_CROWD_RE,
 ) -> dict[str, list[tuple[Path, np.ndarray]]]:
-    """Parse an rF2 .SCN and classify GMTs into ground, buildings, crowds, and lowest-LOD trees."""
+    """Parse an rF2 .SCN and classify GMTs into ground, buildings, fences, crowds, trees, and props."""
     dirs = [gmt_dirs] if isinstance(gmt_dirs, Path) else list(gmt_dirs)
     gmt_lookup = _build_gmt_lookup(dirs)
 
@@ -364,6 +520,7 @@ def classify_scn_meshes(
 
     ground: list[tuple[Path, np.ndarray]] = []
     buildings: list[tuple[Path, np.ndarray]] = []
+    fences: list[tuple[Path, np.ndarray]] = []
     crowds: list[tuple[Path, np.ndarray]] = []
     trees: list[tuple[Path, np.ndarray]] = []
     props: list[tuple[Path, np.ndarray]] = []
@@ -407,8 +564,10 @@ def classify_scn_meshes(
             continue
 
         is_tree = bool(tree_re.search(nl))
-        is_crowd = bool(crowd_re.search(nl)) and not is_tree
+        is_anim_person = bool(ANIM_PEOPLE_RE.search(body))
+        is_crowd = (bool(crowd_re.search(nl)) or is_anim_person) and not is_tree
         is_ground_name = bool(ground_re.search(nl))
+        is_fence_name = bool(fence_re.search(nl))
         is_bldg_name = bool(occluder_re.search(nl))
         is_hat_any = any(re.search(r"\bHATTarget\s*=\s*True\b", ln, re.I) for _, ln in mesh_lines)
         is_coll_any = any(re.search(r"\bCollTarget\s*=\s*True\b", ln, re.I) for _, ln in mesh_lines)
@@ -418,7 +577,7 @@ def classify_scn_meshes(
         if is_tree and len(mesh_lines) > 1:
             selected = [max(mesh_lines, key=_lowest_lod_key)]
         elif not is_crowd and len(mesh_lines) > 1 and (
-            is_hat_any or is_ground_name or (is_coll_any and not skip_occl) or (is_bldg_name and not skip_occl)
+            is_hat_any or is_ground_name or (is_coll_any and not skip_occl) or (is_bldg_name and not skip_occl) or is_fence_name
         ):
             # Prefer highest detail HAT/CollTarget or lowest LODIn
             selected = sorted(
@@ -445,7 +604,11 @@ def classify_scn_meshes(
                 continue
 
             is_ground = is_hat or (bool(ground_re.search(nl)) and not nl.startswith("racesurface"))
-            is_bldg = (not is_ground and not is_tree and not is_crowd) and (
+            is_crowd_item = is_crowd or (not is_ground and not is_tree and bool(crowd_re.search(p.stem.lower())))
+            is_fence = (not is_ground and not is_tree and not is_crowd_item) and (
+                is_fence_name or bool(fence_re.search(p.stem.lower()))
+            )
+            is_bldg = (not is_ground and not is_tree and not is_crowd_item and not is_fence) and (
                 (is_coll and not skip_occl)
                 or (bool(occluder_re.search(nl)) and not skip_occl)
             )
@@ -456,9 +619,12 @@ def classify_scn_meshes(
             elif is_tree:
                 seen.add(sk)
                 trees.append((p, pos_off))
-            elif is_crowd:
+            elif is_crowd_item:
                 seen.add(sk)
                 crowds.append((p, pos_off))
+            elif is_fence:
+                seen.add(sk)
+                fences.append((p, pos_off))
             elif is_bldg:
                 seen.add(sk)
                 buildings.append((p, pos_off))
@@ -466,7 +632,7 @@ def classify_scn_meshes(
                 seen.add(sk)
                 props.append((p, pos_off))
 
-    return {"ground": ground, "buildings": buildings, "crowds": crowds, "trees": trees, "props": props}
+    return {"ground": ground, "buildings": buildings, "fences": fences, "crowds": crowds, "trees": trees, "props": props}
 
 
 def extract_crowd_anchors(crowd_entries: list[tuple[Path, np.ndarray]], dedup_cell: float = 1.5) -> np.ndarray:
@@ -674,10 +840,17 @@ class SpatialTrackGeometry:
         prop_verts: np.ndarray | None = None,
         prop_tris: np.ndarray | None = None,
         prop_tri_grid: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+        n_solid_tris: int | None = None,
+        ground_surf: np.ndarray | None = None,
     ) -> None:
         self.verts = verts
         self.tris = tris
         self.n_ground_tris = int(n_ground_tris)
+        self.n_solid_tris = len(tris) if n_solid_tris is None else int(n_solid_tris)
+        if ground_surf is not None and len(ground_surf) == self.n_ground_tris:
+            self.ground_surf = np.ascontiguousarray(ground_surf, dtype=np.uint8)
+        else:
+            self.ground_surf = np.full(self.n_ground_tris, SURF_GRASS, dtype=np.uint8)
         self.crowd_pts = crowd_pts
         self.grid_keys = grid_keys
         self.grid_starts = grid_starts
@@ -788,6 +961,8 @@ class SpatialTrackGeometry:
             verts=self.verts,
             tris=self.tris,
             n_ground_tris=np.int64(self.n_ground_tris),
+            n_solid_tris=np.int64(self.n_solid_tris),
+            ground_surf=self.ground_surf,
             crowd_pts=self.crowd_pts,
             grid_keys=self.grid_keys,
             grid_starts=self.grid_starts,
@@ -849,6 +1024,8 @@ class SpatialTrackGeometry:
             prop_verts=data["prop_verts"] if "prop_verts" in data else None,
             prop_tris=data["prop_tris"] if "prop_tris" in data else None,
             prop_tri_grid=prop_tri_grid,
+            n_solid_tris=int(data["n_solid_tris"]) if "n_solid_tris" in data else None,
+            ground_surf=data["ground_surf"] if "ground_surf" in data else None,
         )
 
     def _query_cell_tris(self, cx: int, cz: int) -> np.ndarray:
@@ -1430,20 +1607,25 @@ def build_or_load_track_geometry(
         crowd_re=crowd_re,
     )
 
-    unique_gb = list(dict.fromkeys(p for g in ("ground", "buildings") for p, _ in classes[g]))
+    unique_ground = list(dict.fromkeys(p for p, _ in classes["ground"]))
+    unique_bf = list(dict.fromkeys(p for g in ("buildings", "fences") for p, _ in classes[g]))
     unique_trees = list(dict.fromkeys(p for p, _ in classes["trees"]))
     unique_props = list(dict.fromkeys(p for p, _ in classes.get("props", [])))
 
     workers = min(8, os.cpu_count() or 4)
-    gb_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    gnd_cache: dict[Path, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    bf_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
     tree_cache: dict[Path, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     prop_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        gb_futs = {p: pool.submit(read_gmt_mesh, p, None) for p in unique_gb}
+        gnd_futs = {p: pool.submit(read_gmt_mesh_with_surfaces, p, None) for p in unique_ground}
+        bf_futs = {p: pool.submit(read_gmt_mesh, p, None) for p in unique_bf}
         tree_futs = {p: pool.submit(read_gmt_tree_data, p, None) for p in unique_trees}
-        prop_futs = {p: pool.submit(read_gmt_simplified_mesh, p, None, max_tris=320) for p in unique_props}
-        for p, fut in gb_futs.items():
-            gb_cache[p] = fut.result()
+        prop_futs = {p: pool.submit(read_gmt_simplified_mesh, p, None, max_tris=1200) for p in unique_props}
+        for p, fut in gnd_futs.items():
+            gnd_cache[p] = fut.result()
+        for p, fut in bf_futs.items():
+            bf_cache[p] = fut.result()
         for p, fut in tree_futs.items():
             tree_cache[p] = fut.result()
         for p, fut in prop_futs.items():
@@ -1451,13 +1633,28 @@ def build_or_load_track_geometry(
 
     vert_chunks: list[np.ndarray] = []
     tri_chunks: list[np.ndarray] = []
+    gnd_surf_chunks: list[np.ndarray] = []
     v_offset = 0
+    total_gb_tris = 0
     n_ground_tris = 0
+    n_solid_tris = 0
 
-    for group_name in ("ground", "buildings"):
-        group_tris = 0
+    for p, pos_off in classes["ground"]:
+        v, tr, sf = gnd_cache[p]
+        if len(v) == 0 or len(tr) == 0:
+            continue
+        if np.any(pos_off != 0):
+            v = v + pos_off.astype(np.float32)[None, :]
+        vert_chunks.append(v)
+        tri_chunks.append(tr + v_offset)
+        gnd_surf_chunks.append(sf)
+        v_offset += len(v)
+        total_gb_tris += len(tr)
+    n_ground_tris = total_gb_tris
+
+    for group_name in ("buildings", "fences"):
         for p, pos_off in classes[group_name]:
-            v, tr = gb_cache[p]
+            v, tr = bf_cache[p]
             if len(v) == 0 or len(tr) == 0:
                 continue
             if np.any(pos_off != 0):
@@ -1465,12 +1662,13 @@ def build_or_load_track_geometry(
             vert_chunks.append(v)
             tri_chunks.append(tr + v_offset)
             v_offset += len(v)
-            group_tris += len(tr)
-        if group_name == "ground":
-            n_ground_tris = group_tris
+            total_gb_tris += len(tr)
+        if group_name == "buildings":
+            n_solid_tris = total_gb_tris
 
     verts = np.vstack(vert_chunks).astype(np.float32, copy=False) if vert_chunks else np.empty((0, 3), dtype=np.float32)
     tris = np.vstack(tri_chunks).astype(np.int32, copy=False) if tri_chunks else np.empty((0, 3), dtype=np.int32)
+    ground_surf = np.concatenate(gnd_surf_chunks).astype(np.uint8, copy=False) if gnd_surf_chunks else np.empty(0, dtype=np.uint8)
     crowd_pts = extract_crowd_anchors(classes["crowds"], dedup_cell=1.5)
 
     tree_v_chunks: list[np.ndarray] = []
@@ -1530,6 +1728,8 @@ def build_or_load_track_geometry(
         tree_billboards=tree_billboards,
         prop_verts=prop_verts,
         prop_tris=prop_tris,
+        n_solid_tris=n_solid_tris,
+        ground_surf=ground_surf,
     )
     geom.save_cache(cache_path)
     dt = time.perf_counter() - t0

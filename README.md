@@ -1,6 +1,6 @@
-# `rF2camtool` — rFactor 2 Multi-Track Camera Studio & Generator
+# `rF2camtool` — rFactor 2 Camera Studio & Generator
 
-Geometry-aware spectator & flightpath camera generator, unencrypted GMT3 + `.MAS` occlusion engine, hairpin-safe activation solver, lowest-LOD tree previewer, and interactive 2D Canvas + Fullscreen `WASD` WebGL 3D camera studio for rFactor 2 tracks.
+Geometry-aware spectator & flightpath camera generator, unencrypted GMT3 + `.MAS` occlusion engine, hairpin-safe activation solver, lowest-LOD tree previewer, and interactive 2D Canvas + Fullscreen `WSAD` WebGL 3D camera studio for rFactor 2 tracks.
 
 ## Package Layout
 
@@ -15,6 +15,13 @@ Geometry-aware spectator & flightpath camera generator, unencrypted GMT3 + `.MAS
 | [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) | Yes | Architecture, verified rF2 coordinate/GMT3/billboard/`Flags1` findings, CLI & UI guide |
 | [`CHANGELOG.md`](CHANGELOG.md) | Yes | Versioned release history covering multi-track studio, flightpaths, empirical tuning, and live progress UI |
 | `cache/` | **No** | Per-track local caches (`cache/<track_slug>/geom_cache.npz`, `cands_v3_*.json`, studio HTML, extracted `.MAS` assets & safe `.CAM` exports) |
+
+## Requirements (Running Locally)
+
+- **OS:** Windows 10/11 (64-bit) — required for rFactor 2, `ModMgr.exe` `.MAS` extraction, and the native folder picker.
+- **Python:** `>= 3.12` (recommended via [`uv`](https://docs.astral.sh/uv/), or standard `pip` + `.venv`).
+- **Python Dependencies:** `numpy >= 1.26` only (the HTTP server, JSON, WebGL studio UI, and ZIP/MAS helpers use Python stdlib).
+- **Browser:** Any modern WebGL-capable browser (Chrome, Edge, Firefox).
 
 ## Setup
 
@@ -32,6 +39,11 @@ uv sync
 uv run rf2-cam-viewer
 ```
 
+## Save Behavior (DevMode vs Installed / `.MAS`)
+
+- **Loose tracks (including `ModDev\Locations`):** Clicking **Apply & Save .CAM** writes in-place to the layout `.cam` file with timestamped backups in `_backups/`.
+- **Installed `.MAS` tracks (e.g., `Installed\Locations`):** Clicking **Apply & Save .CAM** automatically writes the formatted `.cam` override directly to `<rF2_root>\UserData\Cameras\<layout>.cam` (with backups in `cache/<slug>/export/_backups/`), ready for rFactor 2 Retail once `"Broadcast Custom Cameras"` is enabled. If no rF2 root is configured, it falls back safely to `cache/<slug>/export/`.
+
 ## CLI Recipes (Optional Direct Track Run)
 
 ```powershell
@@ -48,4 +60,4 @@ uv run rf2-cam-gen --track "<path-to-track-folder>" --audit-cam "<path-to-file>.
 uv run python -m unittest discover -s tests -v
 ```
 
-See [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) for verified coordinate math, GMT3 billboard channel findings, fullscreen `WASD+Q/E` controls, flightpath spline editing, and safe `.MAS` export behavior.
+See [`docs/rf2_camera_pipeline.md`](docs/rf2_camera_pipeline.md) for verified coordinate math, GMT3 billboard channel findings, fullscreen `WSAD+Q/E` controls, flightpath spline editing, and safe `.MAS` export behavior.

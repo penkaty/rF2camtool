@@ -536,15 +536,18 @@ StaticCam=CAM_G2
             self.assertIn("function moveActivationPoint", html_txt)
             self.assertIn("track_wp_xyz", html_txt)
 
-            # Verify binary mesh <2I header (opaque_cnt, tree_cnt) with & without billboard trees
+            # Verify binary RFM2 <4I header (magic, opaque_cnt, fence_cnt, tree_cnt) with & without billboard trees
             buf_with_trees = rf2_cam_viewer.extract_local_gmt_mesh(geom, -66.0, 2.0, 120.0, radius=100.0, include_trees=True)
             buf_no_trees = rf2_cam_viewer.extract_local_gmt_mesh(geom, -66.0, 2.0, 120.0, radius=100.0, include_trees=False)
-            op_w, tr_w = struct.unpack("<2I", buf_with_trees[:8])
-            op_n, tr_n = struct.unpack("<2I", buf_no_trees[:8])
+            m_w, op_w, f_w, tr_w = struct.unpack("<4I", buf_with_trees[:16])
+            m_n, op_n, f_n, tr_n = struct.unpack("<4I", buf_no_trees[:16])
+            self.assertEqual(m_w, rf2_cam_viewer.RFM2_MAGIC)
+            self.assertEqual(m_n, rf2_cam_viewer.RFM2_MAGIC)
             self.assertGreater(tr_w, 0)
             self.assertEqual(tr_n, 0)
             self.assertEqual(op_w, op_n)
-            self.assertEqual(len(buf_with_trees), 8 + (op_w + tr_w) * 3 * 6 * 4)
+            self.assertEqual(f_w, f_n)
+            self.assertEqual(len(buf_with_trees), 16 + (op_w + f_w + tr_w) * 48)
 
             session = rf2_cam_viewer.ViewerSession(
                 html_path=html_path,
@@ -575,9 +578,10 @@ StaticCam=CAM_G2
                 m_res = conn.getresponse()
                 self.assertEqual(m_res.status, 200)
                 m_bytes = m_res.read()
-                m_op, m_tr = struct.unpack("<2I", m_bytes[:8])
+                m_magic, m_op, m_fn, m_tr = struct.unpack("<4I", m_bytes[:16])
+                self.assertEqual(m_magic, rf2_cam_viewer.RFM2_MAGIC)
                 self.assertGreater(m_tr, 0)
-                self.assertEqual(len(m_bytes), 8 + (m_op + m_tr) * 3 * 6 * 4)
+                self.assertEqual(len(m_bytes), 16 + (m_op + m_fn + m_tr) * 48)
 
                 conn.request("GET", "/api/ground?x=-60&z=100&ref_y=1.0")
                 g_res = json.loads(conn.getresponse().read())
@@ -662,7 +666,7 @@ StaticCam=CAM_G2
 
                 conn.request("GET", "/api/mesh?x=0&y=0&z=0")
                 empty_mesh = conn.getresponse().read()
-                self.assertEqual(struct.unpack("<2I", empty_mesh[:8]), (0, 0))
+                self.assertEqual(struct.unpack("<4I", empty_mesh[:16]), (rf2_cam_viewer.RFM2_MAGIC, 0, 0, 0))
 
                 scan_body = json.dumps({"track_path": str(track_dir)}).encode("utf-8")
                 conn.request("POST", "/api/scan-layouts", body=scan_body, headers={"Content-Type": "application/json"})
@@ -3426,14 +3430,16 @@ sandbox.globalThis = sandbox;
             cell_size=200.0,
         )
         buf = rf2_cam_viewer.extract_local_gmt_mesh(geom, 0.0, 0.0, 0.0, include_trees=True)
-        op_cnt, tr_cnt = struct.unpack("<2I", buf[:8])
+        magic, op_cnt, fence_cnt, tr_cnt = struct.unpack("<4I", buf[:16])
+        self.assertEqual(magic, rf2_cam_viewer.RFM2_MAGIC)
         # Near ground + far ground (1050m) + far building (950m, +220m Y) included; 1500m excluded
         self.assertEqual(op_cnt, 3)
+        self.assertEqual(fence_cnt, 0)
         self.assertEqual(tr_cnt, 0)
         html_out = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload(1))
         self.assertIn("3600.0", html_out)
-        self.assertIn("1320 : 1230", html_out)
-        self.assertIn("1260 / (wstep * STEP)", html_out)
+        self.assertIn("MESH_QUALITY_RADII", html_out)
+        self.assertIn("1450.0 / Math.max(0.5, wstep)", html_out)
         self.assertIn("1350.0", html_out)
 
     def test_write_aiw_timing_sectors_roundtrip(self) -> None:
@@ -4536,9 +4542,74 @@ const evalIn = expr => vm.runInContext(expr, ctx);
 
             buf_with = rf2_cam_viewer.extract_local_gmt_mesh(geom2, -68.0, 1.0, 40.0, radius=1230.0, include_props=True)
             buf_without = rf2_cam_viewer.extract_local_gmt_mesh(geom2, -68.0, 1.0, 40.0, radius=1230.0, include_props=False)
-            op_with, _ = struct.unpack_from("<2I", buf_with, 0)
-            op_without, _ = struct.unpack_from("<2I", buf_without, 0)
+            magic_w, op_with, f_with, t_with = struct.unpack_from("<4I", buf_with, 0)
+            magic_wo, op_without, f_wo, t_wo = struct.unpack_from("<4I", buf_without, 0)
+            self.assertEqual(magic_w, rf2_cam_viewer.RFM2_MAGIC)
+            self.assertEqual(magic_wo, rf2_cam_viewer.RFM2_MAGIC)
+            self.assertEqual(len(buf_with), 16 + (op_with + f_with + t_with) * 48)
+            self.assertEqual(len(buf_without), 16 + (op_without + f_wo + t_wo) * 48)
             self.assertGreater(op_with, op_without)
+
+    def test_fences_translucent_pass_los_solid_and_cluster_decimation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, layout_dir = _build_synthetic_circuit(root)
+            gmt_dir = track_dir / "Assets" / "GMT"
+
+            # Catchfence wall across [-60, 0..8, 10..30]
+            fence_v = np.array(
+                [[-60.0, 0.0, 10.0], [-60.0, 0.0, 30.0], [-60.0, 8.0, 30.0], [-60.0, 8.0, 10.0]],
+                dtype=np.float32,
+            )
+            fence_t = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+            _write_gmt3(gmt_dir / "catchfence_01.gmt", fence_v, fence_t)
+
+            # High-poly subdivided grid (40x40 = 3200 tris) to verify vertex-cluster decimation
+            gx, gz = np.meshgrid(np.linspace(0.0, 20.0, 41), np.linspace(0.0, 20.0, 41))
+            hi_v = np.column_stack([gx.ravel(), np.zeros(gx.size), gz.ravel()]).astype(np.float32)
+            hi_t_list = []
+            for r in range(40):
+                for c in range(40):
+                    i0 = r * 41 + c
+                    hi_t_list.append([i0, i0 + 1, i0 + 42])
+                    hi_t_list.append([i0, i0 + 42, i0 + 41])
+            hi_t = np.array(hi_t_list, dtype=np.int32)
+            _write_gmt3(gmt_dir / "grandstand_hi.gmt", hi_v, hi_t)
+            dec_v, dec_t = rf2_gmt.read_gmt_simplified_mesh(gmt_dir / "grandstand_hi.gmt", max_tris=400)
+            self.assertGreater(len(dec_t), 0)
+            self.assertLessEqual(len(dec_t), 400)
+            self.assertEqual((dec_t[:, 0] == dec_t[:, 1]).sum(), 0)
+            self.assertLess(len(dec_v), len(hi_v))
+
+            scn_path = layout_dir / "CIRCUIT_A.SCN"
+            scn_path.write_text(
+                scn_path.read_text(encoding="latin-1")
+                + "\nInstance=safetyfence_t1\n{\n  MeshFile=catchfence_01.gmt CollTarget=True HATTarget=False\n}\n",
+                encoding="latin-1",
+            )
+
+            classes = rf2_gmt.classify_scn_meshes(scn_path, [gmt_dir])
+            self.assertIn("catchfence_01.gmt", {p.name.lower() for p, _ in classes["fences"]})
+            self.assertNotIn("catchfence_01.gmt", {p.name.lower() for p, _ in classes["buildings"]})
+
+            cache_path = root / "cache" / "geom_cache.npz"
+            geom = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=True)
+            self.assertLess(geom.n_solid_tris, len(geom.tris))
+            # Fences remain solid LOS blockers for camera auto-generation
+            self.assertFalse(
+                geom.is_segment_visible(
+                    np.array([-64.0, 2.0, 20.0], dtype=np.float32),
+                    np.array([-56.0, 2.0, 20.0], dtype=np.float32),
+                )
+            )
+            geom2 = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=False)
+            self.assertEqual(geom2.n_solid_tris, geom.n_solid_tris)
+
+            buf_low = rf2_cam_viewer.extract_local_gmt_mesh(geom2, -60.0, 2.0, 20.0, quality="low")
+            magic, op_cnt, fence_cnt, tree_cnt = struct.unpack_from("<4I", buf_low, 0)
+            self.assertEqual(magic, rf2_cam_viewer.RFM2_MAGIC)
+            self.assertEqual(fence_cnt, 2)
+            self.assertEqual(len(buf_low), 16 + (op_cnt + fence_cnt + tree_cnt) * 48)
 
     def test_no_terrain_backdrop_and_road_ribbon_present(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4547,9 +4618,9 @@ const evalIn = expr => vm.runInContext(expr, ctx);
             layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
             session = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, layout=layout, active_group=2, cache_root=root / "cache")
             html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
-            for removed in ("chkTerrain", "loadTerrainMapImage", "/api/terrain-map", "terrain_bounds"):
+            for removed in ("chkTerrain", "loadTerrainMapImage", "/api/terrain-map", "terrain_bounds", "#586370"):
                 self.assertNotIn(removed, html)
-            for present in ("chkProps", "track_wp_lr_off", "#586370"):
+            for present in ("chkProps", "track_wp_lr_off", "track_fast_xyz", "meshQuality", "#3b434d"):
                 self.assertIn(present, html)
 
             srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
@@ -4620,6 +4691,271 @@ const evalIn = expr => vm.runInContext(expr, ctx);
             self.assertEqual(len(info2["cached"]), 1)
             self.assertTrue(info2["cached"][0]["has_geom_cache"])
             self.assertEqual(info2["cached"][0]["layout_name"], "CIRCUIT_A")
+
+    def test_parse_aiw_fast_line_wp_pathinfo2_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            aiw_p2 = root / "fast_p2.aiw"
+            lines_p2 = []
+            for i in range(16):
+                z = i * 10.0
+                lines_p2.append(
+                    f"wp_pos=(0.0,0.0,{z:.1f})\n"
+                    f"wp_perp=(1.0,0.0,0.0)\n"
+                    f"wp_normal=(0.0,1.0,0.0)\n"
+                    f"wp_pathinfo2=(0,2.5,0.5,30.0)\n"
+                    f"wp_pathinfo2=(1,-2.0,0.5,25.0)\n"
+                    f"wp_width=(6.0,6.0,8.0,8.0)\n"
+                    f"wp_branchID=(0)\n"
+                )
+            aiw_p2.write_text("".join(lines_p2), encoding="latin-1")
+            tr2 = rf2_cam_gen.parse_aiw_main_branch(aiw_p2)
+            self.assertIsNotNone(tr2.fast_pts)
+            self.assertTrue(np.allclose(tr2.fast_pts[:, 0], 2.5, atol=1e-5))
+
+            aiw_legacy = root / "fast_legacy.aiw"
+            lines_leg = []
+            for i in range(16):
+                z = i * 10.0
+                lines_leg.append(
+                    f"wp_pos=(0.0,0.0,{z:.1f})\n"
+                    f"wp_perp=(1.0,0.0,0.0)\n"
+                    f"wp_normal=(0.0,1.0,0.0)\n"
+                    f"wp_path=(-3.0,0.0)\n"
+                    f"wp_width=(6.0,6.0,8.0,8.0)\n"
+                    f"wp_branchID=(0)\n"
+                )
+            aiw_legacy.write_text("".join(lines_leg), encoding="latin-1")
+            tr_leg = rf2_cam_gen.parse_aiw_main_branch(aiw_legacy)
+            self.assertTrue(np.allclose(tr_leg.fast_pts[:, 0], -3.0, atol=1e-5))
+
+            aiw_none = root / "no_fast.aiw"
+            lines_none = []
+            for i in range(16):
+                z = i * 10.0
+                lines_none.append(
+                    f"wp_pos=(0.0,0.0,{z:.1f})\n"
+                    f"wp_perp=(1.0,0.0,0.0)\n"
+                    f"wp_width=(6.0,6.0,8.0,8.0)\n"
+                    f"wp_branchID=(0)\n"
+                )
+            aiw_none.write_text("".join(lines_none), encoding="latin-1")
+            tr_none = rf2_cam_gen.parse_aiw_main_branch(aiw_none)
+            self.assertTrue(np.allclose(tr_none.fast_pts, tr_none.pts, atol=1e-6))
+
+    def test_gmt3_ground_surface_materials_and_people_crowd_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, layout_dir = _build_synthetic_circuit(root)
+            gmt_dir = track_dir / "Assets" / "GMT"
+
+            # Build a 2-submesh GMT3 with material table: mat 0 = ROADE_WET, mat 1 = RMBL_WET
+            verts = np.array(
+                [
+                    [0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 0.0, 5.0],
+                    [5.0, 0.0, 5.0], [10.0, 0.0, 5.0], [10.0, 0.0, 10.0],
+                ],
+                dtype=np.float32,
+            )
+            tris = np.array([[0, 1, 2], [0, 1, 2]], dtype=np.int32)
+            nv = len(verts)
+            ni = len(tris) * 3
+            nsub = 2
+            submesh_table_off = 888
+            vert_start = submesh_table_off + nsub * 156
+            idx_start = vert_start + nv * 12
+            end_off = idx_start + ni * 2
+            buf = bytearray(end_off)
+            struct.pack_into("<2I", buf, 0, end_off - 4, 0)
+            bmin, bmax = verts.min(axis=0), verts.max(axis=0)
+            struct.pack_into("<6f", buf, 200, *bmin.tolist(), *bmax.tolist())
+            struct.pack_into("<4I", buf, 316, nv, vert_start - 4, ni, idx_start - 4)
+            struct.pack_into("<I", buf, 332, nsub)
+            struct.pack_into("<10I", buf, submesh_table_off, 0, 3, 0, 3, 0, 0, 0, 0, 0, 0)
+            struct.pack_into("<10I", buf, submesh_table_off + 156, 0, 3, 0, 3, 0, 0, 3, 0, 3, 1)
+            buf[vert_start:idx_start] = verts.astype("<f4").tobytes()
+            buf[idx_start:end_off] = np.array([0, 1, 2, 0, 1, 2], dtype="<u2").tobytes()
+
+            tail = bytearray()
+            tail.extend(struct.pack("<I", 2))
+            for mat_name in (b"ROADE_WET", b"RMBL_WET"):
+                rec = bytearray(260)
+                rec[: len(mat_name)] = mat_name
+                struct.pack_into("<I", rec, 256, 0)
+                tail.extend(rec)
+            road_gmt = gmt_dir / "racesurface_mat_test.gmt"
+            road_gmt.write_bytes(bytes(buf) + bytes(tail))
+
+            _v, _t, sids = rf2_gmt.read_gmt_mesh_with_surfaces(road_gmt)
+            self.assertEqual(sids.tolist(), [rf2_gmt.SURF_ASPHALT, rf2_gmt.SURF_KERB])
+
+            # People / crew / marshal / photographer / animated worker meshes must route to crowds
+            pv = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.25, 1.8, 0.0]], dtype=np.float32)
+            pt = np.array([[0, 1, 2]], dtype=np.int32)
+            for fn in ("teammember_48.gmt", "pitworker_01.gmt", "pitofficial_000.gmt", "camman_01.gmt", "cornerworker_001.gmt", "fotografo_01.gmt"):
+                _write_gmt3(gmt_dir / fn, pv, pt)
+
+            scn_path = layout_dir / "CIRCUIT_A.SCN"
+            scn_path.write_text(
+                scn_path.read_text(encoding="latin-1")
+                + "\nInstance=racesurface_mat_test\n{\n  MeshFile=racesurface_mat_test.gmt CollTarget=True HATTarget=True\n}\n"
+                + "Instance=teammember_48\n{\n  MeshFile=teammember_48.gmt CollTarget=False HATTarget=False\n  Pos=(2.0, 0.0, 2.0)\n}\n"
+                + "Instance=pitworker_01\n{\n  MeshFile=pitworker_01.gmt CollTarget=False HATTarget=False\n  Pos=(4.0, 0.0, 2.0)\n}\n"
+                + "Instance=PitOfficial_000\n{\n  MeshFile=pitofficial_000.gmt CollTarget=False HATTarget=False\n  Pos=(6.0, 0.0, 2.0)\n}\n"
+                + "Instance=camman_01\n{\n  MeshFile=camman_01.gmt CollTarget=False HATTarget=False\n  Pos=(8.0, 0.0, 2.0)\n}\n"
+                + "Instance=CornerWorker_001\n{\n  MeshFile=cornerworker_001.gmt CollTarget=False HATTarget=False\n  AnimFile=CW_FLAGWAVE.ANM\n  Pos=(10.0, 0.0, 2.0)\n}\n"
+                + "Instance=fotografo_01\n{\n  MeshFile=fotografo_01.gmt CollTarget=False HATTarget=False\n  Pos=(12.0, 0.0, 2.0)\n}\n",
+                encoding="latin-1",
+            )
+
+            classes = rf2_gmt.classify_scn_meshes(scn_path, [gmt_dir])
+            crowd_names = {p.name.lower() for p, _ in classes["crowds"]}
+            prop_names = {p.name.lower() for p, _ in classes["props"]}
+            bldg_names = {p.name.lower() for p, _ in classes["buildings"]}
+            for fn in ("teammember_48.gmt", "pitworker_01.gmt", "pitofficial_000.gmt", "camman_01.gmt", "cornerworker_001.gmt", "fotografo_01.gmt"):
+                self.assertIn(fn, crowd_names)
+                self.assertNotIn(fn, prop_names)
+                self.assertNotIn(fn, bldg_names)
+
+            cache_path = root / "cache" / "geom_cache.npz"
+            geom = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=True)
+            self.assertEqual(len(geom.ground_surf), geom.n_ground_tris)
+            self.assertIn(rf2_gmt.SURF_ASPHALT, set(geom.ground_surf.tolist()))
+            self.assertIn(rf2_gmt.SURF_KERB, set(geom.ground_surf.tolist()))
+
+            geom2 = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=False)
+            self.assertTrue(np.array_equal(geom2.ground_surf, geom.ground_surf))
+
+            buf_with_c = rf2_cam_viewer.extract_local_gmt_mesh(geom2, 6.0, 0.0, 2.0, radius=100.0, include_crowds=True)
+            buf_no_c = rf2_cam_viewer.extract_local_gmt_mesh(geom2, 6.0, 0.0, 2.0, radius=100.0, include_crowds=False)
+            _, op_wc, _, _ = struct.unpack_from("<4I", buf_with_c, 0)
+            _, op_nc, _, _ = struct.unpack_from("<4I", buf_no_c, 0)
+            self.assertGreater(op_wc, op_nc)
+
+            html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
+            self.assertIn("chkPeople", html)
+            self.assertIn("chkAiw3d", html)
+
+    def test_dynamic_window_title_and_mas_userdata_cameras_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rf2_root = root / "rF2"
+            mas_dir = rf2_root / "Installed" / "Locations" / "TestMasCircuit" / "1.0"
+            mas_dir.mkdir(parents=True, exist_ok=True)
+            player_dir = rf2_root / "UserData" / "player"
+            player_dir.mkdir(parents=True, exist_ok=True)
+            player_json = player_dir / "player.json"
+            player_json.write_text(
+                '{\n'
+                '  "Miscellaneous": {\n'
+                '    "Broadcast Custom Cameras":false,\n'
+                '    "Broadcast Custom Cameras#":"Whether to load custom cameras from Userdata\\\\Cameras"\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            # Empty HTML title vs loaded HTML title + JS dynamic document.title hooks
+            empty_html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
+            self.assertIn("<title>rF2 Camera Studio</title>", empty_html)
+            self.assertNotIn("No Track Loaded — rF2 Camera Studio", empty_html)
+            self.assertIn('document.title = (DATA && DATA.loaded && DATA.display_name) ? `${DATA.display_name} — rF2 Camera Studio` : "rF2 Camera Studio";', empty_html)
+            self.assertIn('document.title = "Server Stopped — rF2 Camera Studio";', empty_html)
+
+            # Build synthetic simple MAS track inside Installed/Locations/TestMasCircuit/1.0
+            stage = root / "stage"
+            stage_track_dir, layout_dir = _build_synthetic_circuit(stage)
+            gmt_dir = stage_track_dir / "Assets" / "GMT"
+            mas_files: dict[str, bytes] = {}
+            for p in layout_dir.iterdir():
+                if p.is_file():
+                    mas_files[p.name] = p.read_bytes()
+            for p in gmt_dir.iterdir():
+                if p.is_file():
+                    mas_files[p.name] = p.read_bytes()
+            rf2_tracks.create_simple_mas(mas_dir / "track.mas", mas_files)
+
+            cache_root = root / "cache"
+            session = rf2_cam_viewer.ViewerSession(cache_root=cache_root)
+            payload = session.load_track(mas_dir.parent, group=1)
+            self.assertTrue(payload["loaded"])
+            expected_ud_cam = (rf2_root / "UserData" / "Cameras" / "CIRCUIT_A.cam").resolve()
+            self.assertEqual(pathlib.Path(payload["out_cam_path"]).resolve(), expected_ud_cam)
+
+            loaded_html = rf2_cam_viewer.render_studio_html(payload)
+            self.assertIn(f"<title>{payload['display_name']} — rF2 Camera Studio</title>", loaded_html)
+
+            # Apply saves directly to UserData\Cameras\CIRCUIT_A.cam and reports custom_cameras.enabled=False
+            apply_res1 = session.apply({"group": 1, "active_group": 1})
+            self.assertTrue(apply_res1["ok"])
+            self.assertEqual(apply_res1["mode"], "userdata_cameras")
+            self.assertEqual(pathlib.Path(apply_res1["saved_path"]).resolve(), expected_ud_cam)
+            self.assertTrue(expected_ud_cam.is_file())
+            self.assertIsNotNone(apply_res1["custom_cameras"])
+            self.assertFalse(apply_res1["custom_cameras"]["enabled"])
+
+            # Second apply creates a backup under cache/<slug>/export/_backups
+            apply_res2 = session.apply({"group": 1, "active_group": 1})
+            self.assertIsNotNone(apply_res2["backup_path"])
+            self.assertIn("_backups", apply_res2["backup_path"])
+
+            # Enable via HTTP endpoint and verify player.json preserves comments & formatting
+            server = rf2_cam_viewer.create_viewer_server(host="127.0.0.1", port=0, session=session)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/api/enable-custom-cameras", body="{}", headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                en_res = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(en_res["ok"])
+                self.assertTrue(en_res["enabled"])
+                pj_text = player_json.read_text(encoding="utf-8")
+                self.assertIn('"Broadcast Custom Cameras":true,', pj_text)
+                self.assertIn('"Broadcast Custom Cameras#":"Whether to load custom cameras from Userdata\\\\Cameras"', pj_text)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # Loose track outside ModDev still saves in-place
+            loose_root = root / "StandaloneLoose"
+            _loose_track_dir, loose_layout_dir = _build_synthetic_circuit(loose_root)
+            loose_session = rf2_cam_viewer.ViewerSession(cache_root=cache_root)
+            loose_session.load_track(loose_layout_dir, group=1)
+            loose_res = loose_session.apply({"group": 1, "active_group": 1})
+            self.assertEqual(loose_res["mode"], "loose")
+            self.assertEqual(pathlib.Path(loose_res["saved_path"]).resolve(), (loose_layout_dir / "CIRCUIT_A.cam").resolve())
+
+    def test_frozen_cache_root_and_folder_picker_guard(self) -> None:
+        import sys
+        from unittest import mock
+
+        self.assertEqual(rf2_cam_viewer.default_cache_root(), pathlib.Path("cache"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = pathlib.Path(tmp) / "rF2camtool" / "rF2camtool.exe"
+            fake_exe.parent.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                sys, "executable", str(fake_exe)
+            ):
+                self.assertEqual(
+                    rf2_cam_viewer.default_cache_root(),
+                    fake_exe.resolve().parent / "cache",
+                )
+                calls: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    calls.append(list(cmd))
+                    return mock.Mock(returncode=0, stdout="C:\\rF2\n")
+
+                with mock.patch.object(rf2_cam_viewer.subprocess, "run", side_effect=fake_run):
+                    chosen = rf2_cam_viewer.browse_folder_native(str(fake_exe.parent))
+                self.assertEqual(chosen, "C:\\rF2")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], "powershell")
 
 
 if __name__ == "__main__":
