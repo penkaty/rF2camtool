@@ -10,6 +10,7 @@ import struct
 import subprocess
 import zlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -677,3 +678,100 @@ def save_recent_track(
     pref_path.parent.mkdir(parents=True, exist_ok=True)
     pref_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
     return prefs
+
+
+def save_cached_track_meta(layout: TrackLayout, track_path: Path) -> Path:
+    """Persist lightweight metadata alongside geom_cache.npz for instant cached-track listing."""
+    meta_path = layout.cache_dir / "track_meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "slug": layout.slug,
+        "display_name": layout.display_name,
+        "track_path": str(track_path.resolve()),
+        "layout_name": layout.scn_path.stem,
+        "source_kind": layout.source_kind,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta_path
+
+
+def list_cached_tracks(cache_root: Path = Path("cache")) -> list[dict]:
+    """List tracks with a prebuilt geom_cache.npz under cache_root without scanning game drives."""
+    if not cache_root.exists() or not cache_root.is_dir():
+        return []
+    prefs = load_studio_prefs(cache_root)
+    recent_paths = [Path(p) for p in prefs.get("recent_tracks", []) if Path(p).exists()]
+
+    items: list[tuple[float, dict]] = []
+    for child in cache_root.iterdir():
+        if not child.is_dir():
+            continue
+        geom_path = child / "geom_cache.npz"
+        if not geom_path.is_file():
+            continue
+        try:
+            mtime = geom_path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+
+        meta_path = child / "track_meta.json"
+        meta: dict | None = None
+        if meta_path.is_file():
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    meta = raw
+            except (OSError, ValueError):
+                meta = None
+
+        track_path_str = ""
+        display_name = child.name
+        layout_name = ""
+        source_kind = "loose"
+        updated_at = ""
+        if meta is not None:
+            cand_path = str(meta.get("track_path") or "").strip()
+            if not cand_path or not Path(cand_path).exists():
+                continue
+            track_path_str = cand_path
+            display_name = str(meta.get("display_name") or child.name)
+            layout_name = str(meta.get("layout_name") or "")
+            source_kind = str(meta.get("source_kind") or "loose")
+            updated_at = str(meta.get("updated_at") or "")
+        else:
+            # Legacy cache dir without track_meta.json: match against recent_tracks by slug prefix
+            matched_p: Path | None = None
+            for rp in recent_paths:
+                rp_slug = slugify(rp.name)
+                if child.name == rp_slug or child.name.startswith(rp_slug + "_"):
+                    matched_p = rp
+                    break
+            if matched_p is None:
+                continue
+            track_path_str = str(matched_p.resolve())
+            display_name = matched_p.name
+            if child.name.startswith(slugify(matched_p.name) + "_"):
+                layout_name = child.name[len(slugify(matched_p.name)) + 1 :]
+            if not updated_at and mtime > 0:
+                updated_at = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        has_draft = (child / "studio_edits.json").is_file()
+        items.append(
+            (
+                mtime,
+                {
+                    "slug": child.name,
+                    "display_name": display_name,
+                    "track_path": track_path_str,
+                    "layout_name": layout_name,
+                    "source_kind": source_kind,
+                    "has_geom_cache": True,
+                    "has_draft": has_draft,
+                    "updated_at": updated_at,
+                },
+            )
+        )
+
+    items.sort(key=lambda pair: (pair[1]["updated_at"], pair[0]), reverse=True)
+    return [entry for _, entry in items]

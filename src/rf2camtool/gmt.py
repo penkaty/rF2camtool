@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import json
 import math
+import os
 import re
 import struct
 import time
@@ -14,7 +17,7 @@ import numpy as np
 
 CELL_SIZE = 25.0
 KEY_BIAS = 100_000
-GEOM_CACHE_VERSION = 3
+GEOM_CACHE_VERSION = 4
 
 DEFAULT_GROUND_RE = re.compile(
     r"^(?:racesurface|terrain|vis[-_]?terrain|ground|track_?surface|road|asphalt|gravel|infield|grass|kerb|curb)",
@@ -205,6 +208,40 @@ def read_gmt_mesh(path: Path, pos_offset: np.ndarray | None = None) -> tuple[np.
     return verts, tris
 
 
+def read_gmt_simplified_mesh(
+    path: Path,
+    pos_offset: np.ndarray | None = None,
+    *,
+    max_tris: int = 320,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decode and stride-decimate a GMT3 mesh into a compact non-degenerate triangle soup."""
+    verts, tris = read_gmt_mesh(path, pos_offset=pos_offset)
+    if len(verts) == 0 or len(tris) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+
+    orig_tri_count = len(tris)
+    if len(tris) > max_tris * 2:
+        step = max(1, len(tris) // (max_tris * 2))
+        tris = tris[::step]
+
+    v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    keep = areas >= 1e-4
+    if not np.any(keep):
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+    tris = tris[keep]
+
+    if len(tris) > max_tris:
+        step = max(1, len(tris) // max_tris)
+        tris = tris[::step][:max_tris]
+
+    if len(tris) < orig_tri_count:
+        uniq_v, inv = np.unique(tris, return_inverse=True)
+        verts = np.ascontiguousarray(verts[uniq_v], dtype=np.float32)
+        tris = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.int32)
+    return verts, tris
+
+
 def read_gmt_tree_data(
     path: Path,
     pos_offset: np.ndarray | None = None,
@@ -329,7 +366,20 @@ def classify_scn_meshes(
     buildings: list[tuple[Path, np.ndarray]] = []
     crowds: list[tuple[Path, np.ndarray]] = []
     trees: list[tuple[Path, np.ndarray]] = []
+    props: list[tuple[Path, np.ndarray]] = []
     seen: set[tuple[str, tuple[float, float, float]]] = set()
+
+    def _lowest_lod_key(item: tuple[Path, str]) -> tuple[float, int, float]:
+        p, line = item
+        pnl = p.name.lower()
+        is_low_name = 1 if any(tok in pnl for tok in ("2d", "bb", "billboard", "low", "lod")) else 0
+        lod_out = _parse_lod_out(line)
+        lod_in = _parse_lod_in(line)
+        try:
+            fsize = -float(p.stat().st_size)
+        except OSError:
+            fsize = 0.0
+        return (lod_out + lod_in * 0.1, is_low_name, fsize)
 
     for name, body in instances:
         if re.search(r"\bRender\s*=\s*False\b", body, re.I):
@@ -358,24 +408,18 @@ def classify_scn_meshes(
 
         is_tree = bool(tree_re.search(nl))
         is_crowd = bool(crowd_re.search(nl)) and not is_tree
+        is_ground_name = bool(ground_re.search(nl))
+        is_bldg_name = bool(occluder_re.search(nl))
+        is_hat_any = any(re.search(r"\bHATTarget\s*=\s*True\b", ln, re.I) for _, ln in mesh_lines)
+        is_coll_any = any(re.search(r"\bCollTarget\s*=\s*True\b", ln, re.I) for _, ln in mesh_lines)
+        skip_occl = bool(SKIP_OCCLUDER_PART_RE.search(nl))
 
         # Multi-MeshFile LOD selection per Instance
         if is_tree and len(mesh_lines) > 1:
-            # Lowest LOD: highest LODOut / LODIn, or filename with 2d/billboard/lod, or smallest file
-            def _tree_lod_key(item: tuple[Path, str]) -> tuple[float, int, float]:
-                p, line = item
-                pnl = p.name.lower()
-                is_low_name = 1 if any(tok in pnl for tok in ("2d", "bb", "billboard", "low", "lod")) else 0
-                lod_out = _parse_lod_out(line)
-                lod_in = _parse_lod_in(line)
-                try:
-                    fsize = -float(p.stat().st_size)
-                except OSError:
-                    fsize = 0.0
-                return (lod_out + lod_in * 0.1, is_low_name, fsize)
-
-            selected = [max(mesh_lines, key=_tree_lod_key)]
-        elif not is_tree and not is_crowd and len(mesh_lines) > 1:
+            selected = [max(mesh_lines, key=_lowest_lod_key)]
+        elif not is_crowd and len(mesh_lines) > 1 and (
+            is_hat_any or is_ground_name or (is_coll_any and not skip_occl) or (is_bldg_name and not skip_occl)
+        ):
             # Prefer highest detail HAT/CollTarget or lowest LODIn
             selected = sorted(
                 mesh_lines,
@@ -384,6 +428,8 @@ def classify_scn_meshes(
                     _parse_lod_in(it[1]),
                 ),
             )[:1]
+        elif not is_crowd and len(mesh_lines) > 1:
+            selected = [max(mesh_lines, key=_lowest_lod_key)]
         else:
             selected = mesh_lines
 
@@ -400,8 +446,8 @@ def classify_scn_meshes(
 
             is_ground = is_hat or (bool(ground_re.search(nl)) and not nl.startswith("racesurface"))
             is_bldg = (not is_ground and not is_tree and not is_crowd) and (
-                (is_coll and not SKIP_OCCLUDER_PART_RE.search(nl))
-                or (bool(occluder_re.search(nl)) and not SKIP_OCCLUDER_PART_RE.search(nl))
+                (is_coll and not skip_occl)
+                or (bool(occluder_re.search(nl)) and not skip_occl)
             )
 
             if is_ground:
@@ -416,8 +462,11 @@ def classify_scn_meshes(
             elif is_bldg:
                 seen.add(sk)
                 buildings.append((p, pos_off))
+            else:
+                seen.add(sk)
+                props.append((p, pos_off))
 
-    return {"ground": ground, "buildings": buildings, "crowds": crowds, "trees": trees}
+    return {"ground": ground, "buildings": buildings, "crowds": crowds, "trees": trees, "props": props}
 
 
 def extract_crowd_anchors(crowd_entries: list[tuple[Path, np.ndarray]], dedup_cell: float = 1.5) -> np.ndarray:
@@ -493,11 +542,40 @@ def _build_spatial_grid(
     single_ids = np.nonzero(single_mask)[0].astype(np.int32)
     single_keys = _pack_cell(c0[single_mask, 0], c0[single_mask, 1])
 
-    multi_mask = (span > 1) & (span <= 400)
+    key_chunks: list[np.ndarray] = [single_keys]
+    id_chunks: list[np.ndarray] = [single_ids]
+
+    dx1 = (c1[:, 0] - c0[:, 0])
+    dz1 = (c1[:, 1] - c0[:, 1])
+    small_2x1 = (dx1 == 1) & (dz1 == 0)
+    if np.any(small_2x1):
+        ids_21 = np.nonzero(small_2x1)[0].astype(np.int32)
+        cx_a, cz_a = c0[small_2x1, 0], c0[small_2x1, 1]
+        key_chunks.extend([_pack_cell(cx_a, cz_a), _pack_cell(cx_a + 1, cz_a)])
+        id_chunks.extend([ids_21, ids_21])
+
+    small_1x2 = (dx1 == 0) & (dz1 == 1)
+    if np.any(small_1x2):
+        ids_12 = np.nonzero(small_1x2)[0].astype(np.int32)
+        cx_a, cz_a = c0[small_1x2, 0], c0[small_1x2, 1]
+        key_chunks.extend([_pack_cell(cx_a, cz_a), _pack_cell(cx_a, cz_a + 1)])
+        id_chunks.extend([ids_12, ids_12])
+
+    small_2x2 = (dx1 == 1) & (dz1 == 1)
+    if np.any(small_2x2):
+        ids_22 = np.nonzero(small_2x2)[0].astype(np.int32)
+        cx_a, cz_a = c0[small_2x2, 0], c0[small_2x2, 1]
+        key_chunks.extend([
+            _pack_cell(cx_a, cz_a),
+            _pack_cell(cx_a + 1, cz_a),
+            _pack_cell(cx_a, cz_a + 1),
+            _pack_cell(cx_a + 1, cz_a + 1),
+        ])
+        id_chunks.extend([ids_22, ids_22, ids_22, ids_22])
+
+    multi_mask = (span > 1) & (span <= 400) & ~(small_2x1 | small_1x2 | small_2x2)
     multi_idxs = np.nonzero(multi_mask)[0]
 
-    extra_keys: list[np.ndarray] = []
-    extra_ids: list[np.ndarray] = []
     for tid in multi_idxs:
         cx0, cz0 = int(c0[tid, 0]), int(c0[tid, 1])
         cx1, cz1 = int(c1[tid, 0]), int(c1[tid, 1])
@@ -505,15 +583,11 @@ def _build_spatial_grid(
         czs = np.arange(cz0, cz1 + 1, dtype=np.int64)
         gx, gz = np.meshgrid(cxs, czs, indexing="ij")
         ks = _pack_cell(gx.ravel(), gz.ravel())
-        extra_keys.append(ks)
-        extra_ids.append(np.full(len(ks), tid, dtype=np.int32))
+        key_chunks.append(ks)
+        id_chunks.append(np.full(len(ks), tid, dtype=np.int32))
 
-    if extra_keys:
-        all_keys = np.concatenate([single_keys, *extra_keys])
-        all_ids = np.concatenate([single_ids, *extra_ids])
-    else:
-        all_keys = single_keys
-        all_ids = single_ids
+    all_keys = np.concatenate(key_chunks)
+    all_ids = np.concatenate(id_chunks)
 
     order = np.argsort(all_keys, kind="mergesort")
     sorted_keys = all_keys[order]
@@ -597,6 +671,9 @@ class SpatialTrackGeometry:
         tree_billboards: np.ndarray | None = None,
         tree_tri_grid: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
         tree_bb_grid: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+        prop_verts: np.ndarray | None = None,
+        prop_tris: np.ndarray | None = None,
+        prop_tri_grid: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> None:
         self.verts = verts
         self.tris = tris
@@ -655,8 +732,9 @@ class SpatialTrackGeometry:
         if tree_tri_grid is not None:
             self.tgrid_keys, self.tgrid_starts, self.tgrid_counts, self.tgrid_ids = tree_tri_grid
         else:
-            self.tgrid_keys, self.tgrid_starts, self.tgrid_counts, self.tgrid_ids = _build_spatial_grid(
-                self.tree_verts, self.tree_tris, self.cell_size
+            tt_xz = self.tree_tri_mids[:, [0, 2]] if len(self.tree_tri_mids) else np.empty((0, 2), dtype=np.float32)
+            self.tgrid_keys, self.tgrid_starts, self.tgrid_counts, self.tgrid_ids = _build_point_grid(
+                tt_xz, self.cell_size
             )
 
         if tree_bb_grid is not None:
@@ -671,6 +749,36 @@ class SpatialTrackGeometry:
         self.cgrid_keys, self.cgrid_starts, self.cgrid_counts, self.cgrid_ids = _build_point_grid(
             crowd_xz, self.cell_size
         )
+
+        self.prop_verts = (
+            prop_verts.astype(np.float32, copy=False)
+            if prop_verts is not None and len(prop_verts)
+            else np.empty((0, 3), dtype=np.float32)
+        )
+        self.prop_tris = (
+            prop_tris.astype(np.int32, copy=False)
+            if prop_tris is not None and len(prop_tris)
+            else np.empty((0, 3), dtype=np.int32)
+        )
+        if len(self.prop_tris) > 0 and len(self.prop_verts) > 0:
+            pv0 = self.prop_verts[self.prop_tris[:, 0]]
+            pv1 = self.prop_verts[self.prop_tris[:, 1]]
+            pv2 = self.prop_verts[self.prop_tris[:, 2]]
+            self.prop_tri_min = np.minimum(np.minimum(pv0, pv1), pv2)
+            self.prop_tri_max = np.maximum(np.maximum(pv0, pv1), pv2)
+            self.prop_tri_mids = 0.5 * (self.prop_tri_min + self.prop_tri_max)
+        else:
+            self.prop_tri_min = np.empty((0, 3), dtype=np.float32)
+            self.prop_tri_max = np.empty((0, 3), dtype=np.float32)
+            self.prop_tri_mids = np.empty((0, 3), dtype=np.float32)
+
+        if prop_tri_grid is not None:
+            self.pgrid_keys, self.pgrid_starts, self.pgrid_counts, self.pgrid_ids = prop_tri_grid
+        else:
+            pt_xz = self.prop_tri_mids[:, [0, 2]] if len(self.prop_tri_mids) else np.empty((0, 2), dtype=np.float32)
+            self.pgrid_keys, self.pgrid_starts, self.pgrid_counts, self.pgrid_ids = _build_point_grid(
+                pt_xz, self.cell_size
+            )
 
     def save_cache(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -697,6 +805,12 @@ class SpatialTrackGeometry:
             bgrid_starts=self.bgrid_starts,
             bgrid_counts=self.bgrid_counts,
             bgrid_ids=self.bgrid_ids,
+            prop_verts=self.prop_verts,
+            prop_tris=self.prop_tris,
+            pgrid_keys=self.pgrid_keys,
+            pgrid_starts=self.pgrid_starts,
+            pgrid_counts=self.pgrid_counts,
+            pgrid_ids=self.pgrid_ids,
         )
 
     @classmethod
@@ -710,6 +824,11 @@ class SpatialTrackGeometry:
         tree_bb_grid = (
             (data["bgrid_keys"], data["bgrid_starts"], data["bgrid_counts"], data["bgrid_ids"])
             if "bgrid_keys" in data
+            else None
+        )
+        prop_tri_grid = (
+            (data["pgrid_keys"], data["pgrid_starts"], data["pgrid_counts"], data["pgrid_ids"])
+            if "pgrid_keys" in data
             else None
         )
         return cls(
@@ -727,6 +846,9 @@ class SpatialTrackGeometry:
             tree_billboards=data["tree_billboards"] if "tree_billboards" in data else None,
             tree_tri_grid=tree_tri_grid,
             tree_bb_grid=tree_bb_grid,
+            prop_verts=data["prop_verts"] if "prop_verts" in data else None,
+            prop_tris=data["prop_tris"] if "prop_tris" in data else None,
+            prop_tri_grid=prop_tri_grid,
         )
 
     def _query_cell_tris(self, cx: int, cz: int) -> np.ndarray:
@@ -745,6 +867,11 @@ class SpatialTrackGeometry:
     def _query_box_billboards(self, x0: float, x1: float, z0: float, z1: float) -> np.ndarray:
         return _lookup_csr_box(
             self.bgrid_keys, self.bgrid_starts, self.bgrid_counts, self.bgrid_ids, self.cell_size, x0, x1, z0, z1
+        )
+
+    def _query_box_prop_tris(self, x0: float, x1: float, z0: float, z1: float) -> np.ndarray:
+        return _lookup_csr_box(
+            self.pgrid_keys, self.pgrid_starts, self.pgrid_counts, self.pgrid_ids, self.cell_size, x0, x1, z0, z1
         )
 
     def sample_ground_y(self, x: float, z: float, ref_y: float, max_delta: float = 12.0) -> float | None:
@@ -1303,6 +1430,25 @@ def build_or_load_track_geometry(
         crowd_re=crowd_re,
     )
 
+    unique_gb = list(dict.fromkeys(p for g in ("ground", "buildings") for p, _ in classes[g]))
+    unique_trees = list(dict.fromkeys(p for p, _ in classes["trees"]))
+    unique_props = list(dict.fromkeys(p for p, _ in classes.get("props", [])))
+
+    workers = min(8, os.cpu_count() or 4)
+    gb_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    tree_cache: dict[Path, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    prop_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        gb_futs = {p: pool.submit(read_gmt_mesh, p, None) for p in unique_gb}
+        tree_futs = {p: pool.submit(read_gmt_tree_data, p, None) for p in unique_trees}
+        prop_futs = {p: pool.submit(read_gmt_simplified_mesh, p, None, max_tris=320) for p in unique_props}
+        for p, fut in gb_futs.items():
+            gb_cache[p] = fut.result()
+        for p, fut in tree_futs.items():
+            tree_cache[p] = fut.result()
+        for p, fut in prop_futs.items():
+            prop_cache[p] = fut.result()
+
     vert_chunks: list[np.ndarray] = []
     tri_chunks: list[np.ndarray] = []
     v_offset = 0
@@ -1311,9 +1457,11 @@ def build_or_load_track_geometry(
     for group_name in ("ground", "buildings"):
         group_tris = 0
         for p, pos_off in classes[group_name]:
-            v, tr = read_gmt_mesh(p, pos_offset=pos_off)
+            v, tr = gb_cache[p]
             if len(v) == 0 or len(tr) == 0:
                 continue
+            if np.any(pos_off != 0):
+                v = v + pos_off.astype(np.float32)[None, :]
             vert_chunks.append(v)
             tri_chunks.append(tr + v_offset)
             v_offset += len(v)
@@ -1330,12 +1478,17 @@ def build_or_load_track_geometry(
     tree_bb_chunks: list[np.ndarray] = []
     tv_offset = 0
     for p, pos_off in classes["trees"]:
-        tv, tt, tbb = read_gmt_tree_data(p, pos_offset=pos_off)
+        tv, tt, tbb = tree_cache[p]
+        has_off = bool(np.any(pos_off != 0))
+        off_f = pos_off.astype(np.float32) if has_off else None
         if len(tv) > 0 and len(tt) > 0:
-            tree_v_chunks.append(tv)
+            tree_v_chunks.append((tv + off_f[None, :]) if has_off else tv)
             tree_t_chunks.append(tt + tv_offset)
             tv_offset += len(tv)
         if len(tbb) > 0:
+            if has_off:
+                tbb = tbb.copy()
+                tbb[:, :3] += off_f[None, :]
             tree_bb_chunks.append(tbb)
 
     tree_verts = np.vstack(tree_v_chunks).astype(np.float32, copy=False) if tree_v_chunks else np.empty((0, 3), dtype=np.float32)
@@ -1345,6 +1498,21 @@ def build_or_load_track_geometry(
         if tree_bb_chunks
         else np.empty((0, 5), dtype=np.float32)
     )
+
+    prop_v_chunks: list[np.ndarray] = []
+    prop_t_chunks: list[np.ndarray] = []
+    pv_offset = 0
+    for p, pos_off in classes.get("props", []):
+        pv, pt = prop_cache[p]
+        if len(pv) > 0 and len(pt) > 0:
+            if np.any(pos_off != 0):
+                pv = pv + pos_off.astype(np.float32)[None, :]
+            prop_v_chunks.append(pv)
+            prop_t_chunks.append(pt + pv_offset)
+            pv_offset += len(pv)
+
+    prop_verts = np.vstack(prop_v_chunks).astype(np.float32, copy=False) if prop_v_chunks else np.empty((0, 3), dtype=np.float32)
+    prop_tris = np.vstack(prop_t_chunks).astype(np.int32, copy=False) if prop_t_chunks else np.empty((0, 3), dtype=np.int32)
 
     g_keys, g_starts, g_counts, g_ids = _build_spatial_grid(verts, tris, CELL_SIZE)
     geom = SpatialTrackGeometry(
@@ -1360,13 +1528,16 @@ def build_or_load_track_geometry(
         tree_verts=tree_verts,
         tree_tris=tree_tris,
         tree_billboards=tree_billboards,
+        prop_verts=prop_verts,
+        prop_tris=prop_tris,
     )
     geom.save_cache(cache_path)
     dt = time.perf_counter() - t0
     print(
         f"[rf2_gmt] Built spatial geometry in {dt:.2f}s: "
         f"{len(verts):,} verts, {len(tris):,} tris ({n_ground_tris:,} ground), "
-        f"{len(crowd_pts):,} crowds, {len(tree_billboards):,} tree_bb, {len(tree_tris):,} tree_tris -> {cache_path}",
+        f"{len(crowd_pts):,} crowds, {len(tree_billboards):,} tree_bb, {len(tree_tris):,} tree_tris, "
+        f"{len(prop_tris):,} prop_tris -> {cache_path}",
         flush=True,
     )
     return geom

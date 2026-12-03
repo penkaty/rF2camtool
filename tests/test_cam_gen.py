@@ -4470,6 +4470,157 @@ const evalIn = expr => vm.runInContext(expr, ctx);
             xf_verts, _ = rf2_gmt.read_gmt_mesh(gmt_dir / "xfinish.gmt")
             self.assertTrue(np.allclose(xf_verts.mean(axis=0)[[0, 2]], track.pts[5, [0, 2]], atol=0.1))
 
+    def test_trackside_props_classification_cache_roundtrip_and_mesh_range(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, layout_dir = _build_synthetic_circuit(root)
+            gmt_dir = track_dir / "Assets" / "GMT"
+
+            # Generic trackside props (sign, lamp post, TV truck) + skipped sky/hidden
+            prop_v = np.array(
+                [
+                    [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 4.0, 0.0], [0.0, 4.0, 0.0],
+                    [0.0, 0.0, 2.0], [2.0, 0.0, 2.0], [2.0, 4.0, 2.0], [0.0, 4.0, 2.0],
+                ],
+                dtype=np.float32,
+            )
+            prop_t = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int32)
+            _write_gmt3(gmt_dir / "sign_100m.gmt", prop_v + np.array([-70.0, 0.0, 30.0], dtype=np.float32), prop_t)
+            _write_gmt3(gmt_dir / "lamp_post01.gmt", prop_v, prop_t)
+            _write_gmt3(gmt_dir / "truck_tv.gmt", prop_v + np.array([-66.0, 0.0, 50.0], dtype=np.float32), prop_t)
+            _write_gmt3(gmt_dir / "sky_dome.gmt", prop_v, prop_t)
+            _write_gmt3(gmt_dir / "hidden_prop.gmt", prop_v, prop_t)
+
+            # High-detail prop at 350m to verify 450m near_r2 keeps it undecimated
+            _write_gmt3(gmt_dir / "board_far350.gmt", prop_v + np.array([350.0, 0.0, 0.0], dtype=np.float32), prop_t)
+
+            scn_path = layout_dir / "CIRCUIT_A.SCN"
+            scn_path.write_text(
+                scn_path.read_text(encoding="latin-1")
+                + "\nInstance=sign_100m\n{\n  MeshFile=sign_100m.gmt CollTarget=False HATTarget=False\n}\n"
+                + "Instance=lamp_post01\n{\n  MeshFile=lamp_post01.gmt CollTarget=True HATTarget=False\n  Pos=(-68.0, 0.0, 40.0)\n}\n"
+                + "Instance=lamp_post02\n{\n  MeshFile=lamp_post01.gmt CollTarget=True HATTarget=False\n  Pos=(-60.0, 0.0, 42.0)\n}\n"
+                + "Instance=truck_tv\n{\n  MeshFile=truck_tv.gmt CollTarget=False HATTarget=False\n}\n"
+                + "Instance=board_far350\n{\n  MeshFile=board_far350.gmt CollTarget=False HATTarget=False\n}\n"
+                + "Instance=sky_dome\n{\n  MeshFile=sky_dome.gmt CollTarget=False HATTarget=False\n}\n"
+                + "Instance=hidden_prop\n{\n  Render=False\n  MeshFile=hidden_prop.gmt CollTarget=False HATTarget=False\n}\n",
+                encoding="latin-1",
+            )
+
+            classes = rf2_gmt.classify_scn_meshes(scn_path, [gmt_dir])
+            prop_names = {p.name.lower() for p, _ in classes["props"]}
+            bldg_names = {p.name.lower() for p, _ in classes["buildings"]}
+            self.assertTrue({"sign_100m.gmt", "lamp_post01.gmt", "truck_tv.gmt", "board_far350.gmt"}.issubset(prop_names))
+            self.assertEqual(sum(1 for p, _ in classes["props"] if p.name.lower() == "lamp_post01.gmt"), 2)
+            self.assertNotIn("sky_dome.gmt", prop_names | bldg_names)
+            self.assertNotIn("hidden_prop.gmt", prop_names | bldg_names)
+            self.assertNotIn("lamp_post01.gmt", bldg_names)
+
+            cache_path = root / "cache" / "geom_cache.npz"
+            geom = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=True)
+            self.assertGreater(len(geom.prop_tris), 0)
+            # Both repeated lamp_post01 instances are placed at their distinct Pos= offsets
+            self.assertGreater(len(geom._query_box_prop_tris(-61.0, -57.0, 41.0, 45.0)), 0)
+            # Props must NOT block LOS checks
+            self.assertTrue(
+                geom.is_segment_visible(
+                    np.array([-72.0, 1.5, 31.0], dtype=np.float32),
+                    np.array([-66.0, 1.5, 31.0], dtype=np.float32),
+                )
+            )
+
+            # Cache round-trip preserves prop_verts/prop_tris/pgrid
+            geom2 = rf2_gmt.build_or_load_track_geometry(scn_path, [gmt_dir], cache_path, rebuild=False)
+            self.assertEqual(len(geom2.prop_tris), len(geom.prop_tris))
+            self.assertGreater(len(geom2._query_box_prop_tris(-75.0, -60.0, 25.0, 55.0)), 0)
+
+            buf_with = rf2_cam_viewer.extract_local_gmt_mesh(geom2, -68.0, 1.0, 40.0, radius=1230.0, include_props=True)
+            buf_without = rf2_cam_viewer.extract_local_gmt_mesh(geom2, -68.0, 1.0, 40.0, radius=1230.0, include_props=False)
+            op_with, _ = struct.unpack_from("<2I", buf_with, 0)
+            op_without, _ = struct.unpack_from("<2I", buf_without, 0)
+            self.assertGreater(op_with, op_without)
+
+    def test_no_terrain_backdrop_and_road_ribbon_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            session = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, layout=layout, active_group=2, cache_root=root / "cache")
+            html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload())
+            for removed in ("chkTerrain", "loadTerrainMapImage", "/api/terrain-map", "terrain_bounds"):
+                self.assertNotIn(removed, html)
+            for present in ("chkProps", "track_wp_lr_off", "#586370"):
+                self.assertIn(present, html)
+
+            srv = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                conn.request("GET", "/api/terrain-map")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 404)
+                _ = resp.read()
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_first_launch_rf2_root_prompt_and_cached_tracks_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rf2_root = root / "rF2"
+            moddev_loc = rf2_root / "ModDev" / "Locations"
+            track_dir, _ = _build_synthetic_circuit(moddev_loc)
+            cache_root = root / "cache"
+
+            # 1. First launch (no saved rf2_root): must NOT scan disks; prompts user instead
+            session1 = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, active_group=2, cache_root=cache_root)
+            srv1 = rf2_cam_viewer.create_viewer_server(None, None, host="127.0.0.1", port=0, session=session1)
+            port1 = srv1.server_address[1]
+            th1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            th1.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port1, timeout=15)
+                conn.request("GET", "/")
+                html = conn.getresponse().read().decode("utf-8")
+                for marker in ("tpSetupBanner", "btnSetupBrowseRf2", "btnSetupSaveRf2", "btnAutoDetectRf2", "tpCachedWrap", "btnChangeRf2Root"):
+                    self.assertIn(marker, html)
+
+                conn.request("POST", "/api/scan-tracks", body=b"{}", headers={"Content-Type": "application/json"})
+                first = json.loads(conn.getresponse().read())
+                self.assertTrue(first["needs_rf2_root"])
+                self.assertEqual(first["rf2_roots"], [])
+                self.assertEqual(first["discovered"], [])
+                self.assertEqual(first["cached"], [])
+
+                # 2. User provides rF2 root -> persisted and scanned
+                conn.request("POST", "/api/scan-tracks", body=json.dumps({"rf2_root": str(rf2_root)}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                configured = json.loads(conn.getresponse().read())
+                self.assertFalse(configured["needs_rf2_root"])
+                self.assertEqual(len(configured["discovered"]), 1)
+                self.assertTrue((cache_root / "studio_prefs.json").exists())
+
+                # 3. Load track -> writes track_meta.json + geom_cache.npz
+                conn.request("POST", "/api/load-track", body=json.dumps({"track_path": str(track_dir), "layout": "CIRCUIT_A", "group": 2}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                loaded = json.loads(conn.getresponse().read())
+                self.assertTrue(loaded["loaded"])
+                conn.close()
+            finally:
+                srv1.shutdown()
+                srv1.server_close()
+
+            # 4. Subsequent launch: saved rf2_root & cached track appear immediately without passing rf2_root
+            session2 = rf2_cam_viewer.ViewerSession(html_path=None, geom=None, active_group=2, cache_root=cache_root)
+            info2 = session2.list_tracks_info()
+            self.assertFalse(info2["needs_rf2_root"])
+            self.assertEqual(pathlib.Path(info2["rf2_root"]).resolve(), rf2_root.resolve())
+            self.assertEqual(len(info2["discovered"]), 1)
+            self.assertEqual(len(info2["cached"]), 1)
+            self.assertTrue(info2["cached"][0]["has_geom_cache"])
+            self.assertEqual(info2["cached"][0]["layout_name"], "CIRCUIT_A")
+
 
 if __name__ == "__main__":
     unittest.main()

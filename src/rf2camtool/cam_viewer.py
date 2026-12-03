@@ -139,15 +139,16 @@ def extract_local_gmt_mesh(
     cy: float,
     cz: float,
     radius: float = 1230.0,
-    max_tris: int = 110000,
+    max_tris: int = 160000,
     *,
     include_trees: bool = True,
+    include_props: bool = True,
 ) -> bytes:
-    """Extract shaded local GMT triangles + crowds + optional lowest-LOD trees as binary buffer.
+    """Extract shaded local GMT triangles + crowds + optional trees/trackside objects as binary buffer.
 
-    Format: uint32 tri_count + float32[tri_count, 3, 6] (x, y, z, r, g, b).
+    Format: uint32 opaque_tri_count + uint32 tree_tri_count + float32[total, 3, 6] (x, y, z, r, g, b).
     """
-    near_r2 = 150.0 * 150.0
+    near_r2 = 450.0 * 450.0
     tri_ids = geom._query_box_tris(cx - radius, cx + radius, cz - radius, cz + radius)
     if len(tri_ids) > 0:
         mids = 0.5 * (geom.tri_min[tri_ids] + geom.tri_max[tri_ids])
@@ -164,25 +165,45 @@ def extract_local_gmt_mesh(
     gnd_ids = tri_ids[~bldg_mask]
     gnd_d2 = d2[~bldg_mask]
 
-    if len(bldg_ids) > 36000:
+    if len(bldg_ids) > 55000:
         near_b = bldg_d2 <= near_r2
         b_near = bldg_ids[near_b]
         b_far = bldg_ids[~near_b]
-        if len(b_near) >= 36000:
-            step_b = max(1, len(b_near) // 36000)
-            bldg_ids = b_near[::step_b][:36000]
+        if len(b_near) >= 55000:
+            step_b = max(1, len(b_near) // 55000)
+            bldg_ids = b_near[::step_b][:55000]
         else:
-            left_b = 36000 - len(b_near)
+            left_b = 55000 - len(b_near)
             step_bf = max(1, len(b_far) // max(1, left_b))
             bldg_ids = np.concatenate([b_near, b_far[::step_bf][:left_b]])
+
+    prop_tri_ids = np.empty(0, dtype=np.int32)
+    if include_props and len(getattr(geom, "prop_tris", ())) > 0:
+        p_cand = geom._query_box_prop_tris(cx - radius, cx + radius, cz - radius, cz + radius)
+        if len(p_cand) > 0:
+            pmids = geom.prop_tri_mids[p_cand]
+            pd2 = (pmids[:, 0] - cx) ** 2 + (pmids[:, 2] - cz) ** 2
+            pin = (pd2 <= radius * radius) & (np.abs(pmids[:, 1] - cy) <= 350.0)
+            prop_tri_ids = p_cand[pin]
+            prop_d2 = pd2[pin]
+            if len(prop_tri_ids) > 24000:
+                near_p = prop_d2 <= near_r2
+                p_near = prop_tri_ids[near_p]
+                p_far = prop_tri_ids[~near_p]
+                if len(p_near) >= 24000:
+                    prop_tri_ids = p_near[:: max(1, len(p_near) // 24000)][:24000]
+                else:
+                    left_p = 24000 - len(p_near)
+                    step_pf = max(1, len(p_far) // max(1, left_p))
+                    prop_tri_ids = np.concatenate([p_near, p_far[::step_pf][:left_p]])
 
     crowd_tris = np.empty((0, 3, 3), dtype=np.float32)
     crowd_cols = np.empty((0, 3), dtype=np.float32)
     if len(geom.crowd_pts) > 0:
         cd2 = (geom.crowd_pts[:, 0] - cx) ** 2 + (geom.crowd_pts[:, 2] - cz) ** 2
-        c_near = geom.crowd_pts[(cd2 <= 160.0 * 160.0) & (np.abs(geom.crowd_pts[:, 1] - cy) <= 60.0)]
-        if len(c_near) > 150:
-            c_near = c_near[:: max(1, len(c_near) // 150)][:150]
+        c_near = geom.crowd_pts[(cd2 <= 450.0 * 450.0) & (np.abs(geom.crowd_pts[:, 1] - cy) <= 80.0)]
+        if len(c_near) > 350:
+            c_near = c_near[:: max(1, len(c_near) // 350)][:350]
         crowd_tris, crowd_cols = _make_box_tris(
             c_near.astype(np.float32),
             np.array([0.32, 0.88, 0.32], dtype=np.float32),
@@ -202,14 +223,14 @@ def extract_local_gmt_mesh(
                 tin = (td2 <= radius * radius) & (np.abs(tmids[:, 1] - cy) <= 350.0)
                 tree_tri_ids = t_cand[tin]
                 tree_d2 = td2[tin]
-                if len(tree_tri_ids) > 14000:
+                if len(tree_tri_ids) > 20000:
                     near_t = tree_d2 <= near_r2
                     t_near = tree_tri_ids[near_t]
                     t_far = tree_tri_ids[~near_t]
-                    if len(t_near) >= 14000:
-                        tree_tri_ids = t_near[:: max(1, len(t_near) // 14000)][:14000]
+                    if len(t_near) >= 20000:
+                        tree_tri_ids = t_near[:: max(1, len(t_near) // 20000)][:20000]
                     else:
-                        left_t = 14000 - len(t_near)
+                        left_t = 20000 - len(t_near)
                         step_tf = max(1, len(t_far) // max(1, left_t))
                         tree_tri_ids = np.concatenate([t_near, t_far[::step_tf][:left_t]])
         if len(geom.tree_billboards) > 0:
@@ -220,18 +241,18 @@ def extract_local_gmt_mesh(
                 bin_r = (bd2 <= radius * radius) & (np.abs(bbs[:, 1] - cy) <= 300.0)
                 bbs = bbs[bin_r]
                 bd2 = bd2[bin_r]
-                if len(bbs) > 650:
+                if len(bbs) > 1400:
                     order = np.argsort(bd2)
-                    keep_near = order[:250]
-                    far_order = order[250:]
-                    left_bb = 650 - len(keep_near)
+                    keep_near = order[:600]
+                    far_order = order[600:]
+                    left_bb = 1400 - len(keep_near)
                     step_bb = max(1, len(far_order) // max(1, left_bb))
                     sel = np.concatenate([keep_near, far_order[::step_bb][:left_bb]])
                     bbs = bbs[sel]
                 bb_tris, bb_cols = _expand_billboard_trees(bbs)
 
-    used_non_ground = len(bldg_ids) + len(crowd_tris) + len(tree_tri_ids) + len(bb_tris)
-    rem_budget = max(8000, max_tris - used_non_ground)
+    used_non_ground = len(bldg_ids) + len(prop_tri_ids) + len(crowd_tris) + len(tree_tri_ids) + len(bb_tris)
+    rem_budget = max(16000, max_tris - used_non_ground)
     if len(gnd_ids) > rem_budget:
         near_g = gnd_d2 <= near_r2
         g_near = gnd_ids[near_g]
@@ -276,6 +297,16 @@ def extract_local_gmt_mesh(
         base_b = np.array([[0.78, 0.64, 0.50]], dtype=np.float32)
         opaque_tris.append(np.stack([bv0, bv1, bv2], axis=1))
         opaque_cols.append((base_b * shade).astype(np.float32))
+
+    if len(prop_tri_ids) > 0:
+        pt = geom.prop_tris[prop_tri_ids]
+        pv0, pv1, pv2 = geom.prop_verts[pt[:, 0]], geom.prop_verts[pt[:, 1]], geom.prop_verts[pt[:, 2]]
+        nrm = np.cross(pv1 - pv0, pv2 - pv0)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+        shade = (0.42 + 0.58 * np.abs(nrm @ sun))[:, None]
+        base_p = np.array([[0.58, 0.62, 0.68]], dtype=np.float32)
+        opaque_tris.append(np.stack([pv0, pv1, pv2], axis=1))
+        opaque_cols.append((base_p * shade).astype(np.float32))
 
     if len(crowd_tris) > 0:
         opaque_tris.append(crowd_tris)
@@ -863,6 +894,7 @@ def render_studio_html(payload: dict) -> str:
       <input type="range" id="carScrub" min="0" max="100" value="35" />
       <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkFreeLookBar" /> Free-Look</label>
       <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkTrees" checked /> Trees</label>
+      <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" id="chkProps" checked /> Objects</label>
       <input type="range" id="treeOpacity" min="0" max="100" value="50" style="width:54px;flex:none;" title="Tree Opacity" />
       <span id="treeOpVal">50%</span>
       <span id="meshStatus">Road preview</span>
@@ -1034,9 +1066,27 @@ def render_studio_html(payload: dict) -> str:
           <button class="btn btn-primary" id="btnOpenTrack">Open Selected</button>
         </div>
       </div>
+      <div id="tpSetupBanner" style="display:none;background:#161b22;border:1px solid #1f6feb;border-radius:6px;padding:10px;">
+        <div style="font-size:12px;font-weight:600;color:#e6edf3;margin-bottom:4px;">Locate your rFactor 2 Installation</div>
+        <div id="tpSetupDesc" class="stats" style="margin-bottom:8px;">Choose your rFactor 2 root folder (the folder containing ModDev/Locations or Installed/Locations). Saved for future launches.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <input id="tpSetupInput" type="text" placeholder="e.g. D:/SteamLibrary/steamapps/common/rFactor 2" style="flex:1;min-width:220px;padding:5px 8px;background:#0d1117;border:1px solid #30363d;border-radius:5px;color:#e6edf3;font-size:11px;" />
+          <button class="btn" id="btnSetupBrowseRf2">Browse rF2 Folder...</button>
+          <button class="btn btn-primary" id="btnSetupSaveRf2">Save &amp; Scan</button>
+          <button class="btn" id="btnAutoDetectRf2">Auto-detect rF2</button>
+        </div>
+      </div>
+      <div id="tpRootBar" style="display:none;justify-content:space-between;align-items:center;gap:8px;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:6px 9px;">
+        <div style="font-size:11px;color:#8b949e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">rF2 Folder: <b id="tpRootLabel" style="color:#e6edf3;"></b></div>
+        <button class="btn" id="btnChangeRf2Root" style="flex-shrink:0;">Change rF2 Folder</button>
+      </div>
       <div id="tpLayoutsWrap" style="display:none;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:9px;">
         <div style="font-size:11px;font-weight:600;margin-bottom:6px;">Select Track Layout (click to choose, double-click or click Open Selected)</div>
         <div id="tpLayoutsList" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+      </div>
+      <div id="tpCachedWrap" style="display:none;">
+        <div style="font-size:11px;color:#8b949e;margin-bottom:4px;">Cached Tracks (ready immediately — click to select, double-click to open)</div>
+        <div id="tpCachedList" class="track-list" style="max-height:130px;"></div>
       </div>
       <div id="tpRecentWrap" style="display:none;">
         <div style="font-size:11px;color:#8b949e;margin-bottom:4px;">Recent Tracks</div>
@@ -1047,7 +1097,7 @@ def render_studio_html(payload: dict) -> str:
           <span style="font-size:11px;color:#8b949e;">Detected rF2 Tracks (ModDev + Installed) — click to select, double-click to open</span>
           <input id="tpFilter" type="text" placeholder="Filter tracks..." style="padding:3px 7px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;font-size:11px;width:190px;" />
         </div>
-        <div id="tpTrackList" class="track-list"><div class="stats" style="padding:8px;">Scanning rFactor 2 installations...</div></div>
+        <div id="tpTrackList" class="track-list"><div class="stats" style="padding:8px;">Set your rFactor 2 folder above or pick a cached track to begin.</div></div>
       </div>
       <div id="tpProgWrap" class="modal-prog-wrap">
         <div class="prog-track">
@@ -2546,8 +2596,33 @@ function draw(now = performance.now()) {{
     }}
   }}
 
-  ctx.lineWidth = Math.max(1.5, Math.min(5, view.scale * 4));
-  ctx.strokeStyle = "#3b434d";
+  const wpPts = DATA.track_wp_xyz;
+  const lrOff = DATA.track_wp_lr_off;
+  if (wpPts && lrOff && wpPts.length === lrOff.length && wpPts.length >= 3) {{
+    ctx.fillStyle = "#586370";
+    ctx.beginPath();
+    for (let i = 0; i < wpPts.length; i++) {{
+      const p = wpPts[i], o = lrOff[i];
+      const lenL = Math.hypot(o[0], o[1]);
+      const scL = lenL > 1e-4 ? (lenL + 0.5) / lenL : 1.0;
+      const [sx, sz] = w2s(p[0] + o[0] * scL, p[2] + o[1] * scL);
+      if (i === 0) ctx.moveTo(sx, sz); else ctx.lineTo(sx, sz);
+    }}
+    ctx.closePath();
+    for (let i = wpPts.length - 1; i >= 0; i--) {{
+      const p = wpPts[i], o = lrOff[i];
+      const lenR = Math.hypot(o[2], o[3]);
+      const scR = lenR > 1e-4 ? (lenR + 0.5) / lenR : 1.0;
+      const [sx, sz] = w2s(p[0] + o[2] * scR, p[2] + o[3] * scR);
+      if (i === wpPts.length - 1) ctx.moveTo(sx, sz); else ctx.lineTo(sx, sz);
+    }}
+    ctx.closePath();
+    ctx.fill("nonzero");
+  }}
+  ctx.lineWidth = (wpPts && lrOff && wpPts.length === lrOff.length && wpPts.length >= 3)
+    ? 1.6
+    : Math.max(1.8, Math.min(5, view.scale * 4));
+  ctx.strokeStyle = "#586370";
   ctx.beginPath();
   for (let i = 0; i < DATA.track_xyz.length; i++) {{
     const [sx, sz] = w2s(DATA.track_xyz[i][0], DATA.track_xyz[i][2]);
@@ -3693,13 +3768,14 @@ function prefetchNextCameraMesh(activeCamIdx, activePointIdx) {{
 async function prefetchGmtMeshForCam(c) {{
   if (!c || location.protocol === "file:") return;
   const useTrees = document.getElementById("chkTrees").checked ? 1 : 0;
-  const fullKey = `${{c.name}}_t${{useTrees}}`;
+  const useProps = document.getElementById("chkProps")?.checked ? 1 : 0;
+  const fullKey = `${{c.name}}_t${{useTrees}}_p${{useProps}}`;
   if (meshCache.has(fullKey) || meshPrefetchInFlight.has(fullKey)) return;
   meshPrefetchInFlight.add(fullKey);
   try {{
     const pos = getCameraWorldPos(c);
     const meshR = (c.dy_r || 0) > 14 ? 1320 : 1230;
-    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}`;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}`;
     const resp = await fetch(url);
     if (!resp.ok) return;
     const ab = await resp.arrayBuffer();
@@ -4178,7 +4254,8 @@ async function loadLocalGmtMeshAt(pos, cacheKey) {{
     return;
   }}
   const useTrees = document.getElementById("chkTrees").checked ? 1 : 0;
-  const fullKey = `${{cacheKey}}_t${{useTrees}}`;
+  const useProps = document.getElementById("chkProps")?.checked ? 1 : 0;
+  const fullKey = `${{cacheKey}}_t${{useTrees}}_p${{useProps}}`;
   if (meshCache.has(fullKey)) {{
     const entry = meshCache.get(fullKey);
     uploadGmt(entry.opaqueCnt, entry.treeCnt, entry.floats);
@@ -4190,7 +4267,7 @@ async function loadLocalGmtMeshAt(pos, cacheKey) {{
   statusEl.textContent = "Loading 3D GMT...";
   try {{
     const meshR = (cams[selectedIdx]?.dy_r || 0) > 14 ? 1320 : 1230;
-    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}`;
+    const url = `/api/mesh?x=${{pos[0]}}&y=${{pos[1]}}&z=${{pos[2]}}&r=${{meshR}}&trees=${{useTrees}}&props=${{useProps}}`;
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(resp.status);
     const ab = await resp.arrayBuffer();
@@ -5945,7 +6022,11 @@ document.querySelectorAll(".filters .btn").forEach(b => b.addEventListener("clic
 document.getElementById("search").addEventListener("input", e => {{ searchQ = e.target.value; renderList(); }});
 ["chkG1","chkCrowd","chkHP","chkAct"].forEach(id => document.getElementById(id).addEventListener("change", draw));
 document.getElementById("chkTrees").addEventListener("change", () => {{
-  if (cams[selectedIdx]) loadLocalGmtMeshAt(cams[selectedIdx].pos, cams[selectedIdx].name);
+  if (cams[selectedIdx]) loadLocalGmtMeshAt(getCameraWorldPos(cams[selectedIdx]), cams[selectedIdx].name);
+  else if (DATA.track_xyz && DATA.track_xyz.length) loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
+}});
+document.getElementById("chkProps").addEventListener("change", () => {{
+  if (cams[selectedIdx]) loadLocalGmtMeshAt(getCameraWorldPos(cams[selectedIdx]), cams[selectedIdx].name);
   else if (DATA.track_xyz && DATA.track_xyz.length) loadLocalGmtMeshAt(DATA.track_xyz[0], `${{DATA.slug || 'track'}}_wp0`);
 }});
 document.getElementById("treeOpacity").addEventListener("input", e => {{
@@ -6217,16 +6298,56 @@ function renderTrackListModal(tracks, filterText = "") {{
   }});
 }}
 
-async function scanRf2Tracks(optionalRoot = null) {{
+function renderCachedTracksModal(cached) {{
+  const wrap = document.getElementById("tpCachedWrap");
+  const list = document.getElementById("tpCachedList");
+  if (!wrap || !list) return;
+  if (!Array.isArray(cached) || !cached.length) {{
+    wrap.style.display = "none";
+    list.innerHTML = "";
+    return;
+  }}
+  wrap.style.display = "block";
+  list.innerHTML = cached.map(t => `
+    <div class="t-row ${{t.track_path === selectedTrackPath ? 'sel' : ''}}" data-path="${{(t.track_path || '').replace(/"/g, '&quot;')}}" data-lay="${{(t.layout_name || '').replace(/"/g, '&quot;')}}">
+      <div>
+        <div style="font-weight:600;">${{t.display_name || t.slug}}${{t.layout_name ? ` <span class="stats">(${{t.layout_name}})</span>` : ''}}</div>
+        <div class="stats">${{t.track_path || ''}}</div>
+      </div>
+      <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
+        ${{t.has_draft ? '<span class="t-kind" style="background:rgba(210,153,34,0.18);color:#d29922;">Draft</span>' : ''}}
+        <span class="t-kind t-loose">Cached</span>
+      </div>
+    </div>
+  `).join("");
+  list.querySelectorAll(".t-row").forEach(row => {{
+    row.addEventListener("click", () => {{
+      document.getElementById("tpPath").value = row.dataset.path;
+      highlightTrackSelection(row.dataset.path);
+      if (row.dataset.lay) selectedLayoutName = row.dataset.lay;
+      scanTrackLayouts(row.dataset.path);
+    }});
+    row.addEventListener("dblclick", () => {{
+      document.getElementById("tpPath").value = row.dataset.path;
+      highlightTrackSelection(row.dataset.path);
+      if (row.dataset.lay) loadTrackIntoStudio(row.dataset.path, row.dataset.lay);
+      else openSelectedTrack(row.dataset.path);
+    }});
+  }});
+}}
+
+async function scanRf2Tracks(optionalRoot = null, autoDetect = false) {{
   if (location.protocol === "file:") return;
   const statusEl = document.getElementById("tpStatus");
   statusEl.style.color = "#58a6ff";
-  statusEl.textContent = "Scanning rFactor 2 ModDev & Installed tracks...";
+  statusEl.textContent = autoDetect
+    ? "Auto-detecting rFactor 2 installation..."
+    : (optionalRoot ? "Scanning rFactor 2 directory..." : "Loading tracks...");
   try {{
     const resp = await fetch("/api/scan-tracks", {{
       method: "POST",
       headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify({{ rf2_root: optionalRoot || "" }}),
+      body: JSON.stringify({{ rf2_root: optionalRoot || "", auto_detect: Boolean(autoDetect) }}),
     }});
     const d = await resp.json();
     if (!resp.ok) {{
@@ -6234,6 +6355,28 @@ async function scanRf2Tracks(optionalRoot = null) {{
       statusEl.textContent = d.error || "Track scan failed.";
       return;
     }}
+    const setupBanner = document.getElementById("tpSetupBanner");
+    const setupDesc = document.getElementById("tpSetupDesc");
+    const setupInput = document.getElementById("tpSetupInput");
+    const rootBar = document.getElementById("tpRootBar");
+    const rootLabel = document.getElementById("tpRootLabel");
+    if (d.needs_rf2_root) {{
+      if (setupBanner) setupBanner.style.display = "block";
+      if (rootBar) rootBar.style.display = "none";
+      if (setupDesc) {{
+        setupDesc.style.color = d.rf2_root_missing ? "#d29922" : "#8b949e";
+        setupDesc.textContent = d.rf2_root_missing
+          ? `Saved rFactor 2 folder was not found (${{d.rf2_root_missing}}). Please select your rFactor 2 directory.`
+          : "Choose your rFactor 2 root folder (the folder containing ModDev\\Locations or Installed\\Locations). Saved for future launches.";
+      }}
+      if (setupInput && d.rf2_root_missing && !setupInput.value) setupInput.value = d.rf2_root_missing;
+    }} else {{
+      if (setupBanner) setupBanner.style.display = "none";
+      if (rootBar) rootBar.style.display = "flex";
+      if (rootLabel) rootLabel.textContent = d.rf2_root || ((d.rf2_roots && d.rf2_roots[0]) || "");
+    }}
+
+    renderCachedTracksModal(d.cached || []);
     detectedTracks = d.discovered || [];
     const rec = d.recent || [];
     const recWrap = document.getElementById("tpRecentWrap");
@@ -6257,9 +6400,14 @@ async function scanRf2Tracks(optionalRoot = null) {{
       recWrap.style.display = "none";
     }}
     renderTrackListModal(detectedTracks, document.getElementById("tpFilter").value || "");
-    const c = d.counts || {{ moddev: 0, mas: 0 }};
-    const rootDesc = (d.rf2_roots && d.rf2_roots.length) ? d.rf2_roots.join(", ") : "none auto-detected";
-    statusEl.textContent = `Scanned ${{detectedTracks.length}} tracks (ModDev: ${{c.moddev}}, Installed .MAS: ${{c.mas}}) from ${{rootDesc}}`;
+    const c = d.counts || {{ moddev: 0, mas: 0, cached: 0 }};
+    if (d.needs_rf2_root) {{
+      const cacheNote = c.cached ? `${{c.cached}} cached track(s) ready above. ` : "";
+      statusEl.textContent = `${{cacheNote}}Select your rFactor 2 folder above (or click Auto-detect rF2) to list all installed tracks.`;
+    }} else {{
+      const rootDesc = (d.rf2_roots && d.rf2_roots.length) ? d.rf2_roots.join(", ") : "saved folder";
+      statusEl.textContent = `Loaded ${{detectedTracks.length}} tracks (ModDev: ${{c.moddev}}, Installed .MAS: ${{c.mas}}, Cached: ${{c.cached || 0}}) from ${{rootDesc}}`;
+    }}
   }} catch (err) {{
     statusEl.style.color = "#f85149";
     statusEl.textContent = `Scan error: ${{err}}`;
@@ -6438,6 +6586,48 @@ document.getElementById("btnChangeTrack").addEventListener("click", openTrackPic
 document.getElementById("btnCloseTrackModal").addEventListener("click", () => document.getElementById("trackModal").classList.remove("open"));
 document.getElementById("tpFilter").addEventListener("input", e => renderTrackListModal(detectedTracks, e.target.value));
 document.getElementById("btnScanRf2").addEventListener("click", () => scanRf2Tracks(document.getElementById("tpPath").value));
+document.getElementById("btnSetupSaveRf2").addEventListener("click", () => {{
+  const val = (document.getElementById("tpSetupInput").value || document.getElementById("tpPath").value || "").trim();
+  if (!val) {{
+    const statusEl = document.getElementById("tpStatus");
+    statusEl.style.color = "#f85149";
+    statusEl.textContent = "Enter or browse your rFactor 2 installation directory first.";
+    return;
+  }}
+  scanRf2Tracks(val, false);
+}});
+document.getElementById("btnAutoDetectRf2").addEventListener("click", () => scanRf2Tracks(null, true));
+document.getElementById("btnSetupBrowseRf2").addEventListener("click", async () => {{
+  if (location.protocol === "file:") return;
+  const statusEl = document.getElementById("tpStatus");
+  statusEl.style.color = "#58a6ff";
+  statusEl.textContent = "Waiting for OS folder selection...";
+  try {{
+    const r = await fetch("/api/browse-folder", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ initial_dir: document.getElementById("tpSetupInput").value || "" }}),
+    }});
+    const d = await r.json();
+    if (d.path) {{
+      document.getElementById("tpSetupInput").value = d.path;
+      await scanRf2Tracks(d.path, false);
+    }} else {{
+      statusEl.textContent = d.error || "Folder selection cancelled.";
+    }}
+  }} catch (err) {{
+    statusEl.style.color = "#f85149";
+    statusEl.textContent = `Browse error: ${{err}}`;
+  }}
+}});
+document.getElementById("btnChangeRf2Root").addEventListener("click", () => {{
+  const banner = document.getElementById("tpSetupBanner");
+  const rootBar = document.getElementById("tpRootBar");
+  const inp = document.getElementById("tpSetupInput");
+  if (inp && document.getElementById("tpRootLabel")) inp.value = document.getElementById("tpRootLabel").textContent || "";
+  if (banner) banner.style.display = "block";
+  if (rootBar) rootBar.style.display = "none";
+}});
 document.getElementById("btnOpenTrack").addEventListener("click", () => openSelectedTrack());
 document.getElementById("tpPath").addEventListener("keydown", e => {{
   if (e.key === "Enter") openSelectedTrack();
@@ -6575,12 +6765,15 @@ class ViewerSession:
         self.cand_cache_path = cand_cache_path or (layout.cache_dir / "cands_cache.json" if layout else None)
         self.village_mask = None
         self.g1_positions = g1_positions if g1_positions is not None else np.empty((0, 3), dtype=np.float64)
+        self.rf2_root_missing = ""
         if rf2_root is None:
             saved_root = rf2_tracks.load_studio_prefs(cache_root).get("rf2_root")
             if saved_root:
                 p_saved = Path(str(saved_root))
                 if rf2_tracks.is_rf2_install_root(p_saved):
                     rf2_root = p_saved
+                else:
+                    self.rf2_root_missing = str(saved_root)
         self.rf2_root = rf2_root
         self.modmgr_exe = modmgr_exe
         self.cache_root = cache_root
@@ -6618,8 +6811,8 @@ class ViewerSession:
     def _effective_modmgr(self) -> Path | None:
         if self.modmgr_exe is not None and self.modmgr_exe.exists():
             return self.modmgr_exe
-        for root in rf2_tracks.find_rf2_install_roots(self.rf2_root):
-            mm = rf2_tracks.find_modmgr_exe(root)
+        if self.rf2_root is not None:
+            mm = rf2_tracks.find_modmgr_exe(self.rf2_root)
             if mm is not None:
                 return mm
         return None
@@ -6785,27 +6978,44 @@ class ViewerSession:
                 **self._draft_meta_for_group(self.active_group),
             }
 
-    def list_tracks_info(self, rf2_root_override: Path | None = None) -> dict:
-        roots: list[Path] | None = None
+    def list_tracks_info(self, rf2_root_override: Path | None = None, *, auto_detect: bool = False) -> dict:
+        roots: list[Path] = []
         if rf2_root_override is not None:
             cand_root = rf2_root_override
             if rf2_tracks.is_rf2_install_root(cand_root):
                 self.rf2_root = cand_root.resolve()
+                self.rf2_root_missing = ""
                 rf2_tracks.save_rf2_root(self.rf2_root, cache_root=self.cache_root)
                 roots = [self.rf2_root]
             elif not cand_root.exists():
                 raise FileNotFoundError(f"Path does not exist: {cand_root}")
-        if roots is None:
-            roots = rf2_tracks.find_rf2_install_roots(self.rf2_root)
-        discovered = rf2_tracks.scan_rf2_tracks(roots)
+            else:
+                raise ValueError(
+                    "Folder is not an rFactor 2 directory (expected ModDev/Locations or Installed/Locations)."
+                )
+        elif self.rf2_root is not None and rf2_tracks.is_rf2_install_root(self.rf2_root):
+            roots = [self.rf2_root]
+        elif auto_detect:
+            roots = rf2_tracks.find_rf2_install_roots(None)
+            if roots:
+                self.rf2_root = roots[0]
+                self.rf2_root_missing = ""
+                rf2_tracks.save_rf2_root(self.rf2_root, cache_root=self.cache_root)
+
+        discovered = rf2_tracks.scan_rf2_tracks(roots) if roots else []
+        cached = rf2_tracks.list_cached_tracks(self.cache_root)
         prefs = rf2_tracks.load_studio_prefs(self.cache_root)
         moddev_cnt = sum(1 for t in discovered if t.get("kind") == "loose")
         mas_cnt = sum(1 for t in discovered if t.get("kind") == "mas")
         return {
+            "needs_rf2_root": len(roots) == 0,
+            "rf2_root": str(self.rf2_root) if self.rf2_root else "",
+            "rf2_root_missing": self.rf2_root_missing,
             "rf2_roots": [str(r) for r in roots],
+            "cached": cached,
             "discovered": discovered,
             "recent": prefs.get("recent_tracks", []),
-            "counts": {"moddev": moddev_cnt, "mas": mas_cnt},
+            "counts": {"moddev": moddev_cnt, "mas": mas_cnt, "cached": len(cached)},
         }
 
     def scan_layouts(self, track_path: Path) -> list[dict]:
@@ -6889,6 +7099,7 @@ class ViewerSession:
                 self.group_counts = self._compute_group_counts()
 
             rf2_tracks.save_recent_track(track_path, cache_root=self.cache_root, rf2_root=self.rf2_root)
+            rf2_tracks.save_cached_track_meta(layout, track_path)
             self._set_progress(True, 1.0, "Ready", f"Loaded {layout.display_name}")
             return self.build_studio_payload()
         finally:
@@ -7611,8 +7822,12 @@ def create_viewer_server(
             if parsed.path == "/api/tracks":
                 qs = parse_qs(parsed.query)
                 root_arg = qs.get("rf2_root", [""])[0].strip()
+                auto_detect = qs.get("auto_detect", ["0"])[0] in ("1", "true", "True")
                 try:
-                    info = active_session.list_tracks_info(Path(root_arg) if root_arg else None)
+                    info = active_session.list_tracks_info(
+                        Path(root_arg) if root_arg else None,
+                        auto_detect=auto_detect,
+                    )
                     self._send_json(info)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -7640,12 +7855,13 @@ def create_viewer_server(
                     z = float(qs["z"][0])
                     r = min(1600.0, max(50.0, float(qs.get("r", ["1230"])[0])))
                     trees = qs.get("trees", ["1"])[0] not in ("0", "false", "False")
+                    props = qs.get("props", ["1"])[0] not in ("0", "false", "False")
                 except (KeyError, ValueError):
                     self.send_error(HTTPStatus.BAD_REQUEST, "Missing/invalid x, y, z")
                     return
                 cur_geom = active_session.geom
                 payload = (
-                    extract_local_gmt_mesh(cur_geom, x, y, z, radius=r, include_trees=trees)
+                    extract_local_gmt_mesh(cur_geom, x, y, z, radius=r, include_trees=trees, include_props=props)
                     if cur_geom is not None
                     else struct.pack("<2I", 0, 0)
                 )
@@ -7675,7 +7891,11 @@ def create_viewer_server(
                     return
                 if parsed.path == "/api/scan-tracks":
                     root_raw = str(body.get("rf2_root") or "").strip()
-                    info = active_session.list_tracks_info(Path(root_raw) if root_raw else None)
+                    auto_detect = bool(body.get("auto_detect"))
+                    info = active_session.list_tracks_info(
+                        Path(root_raw) if root_raw else None,
+                        auto_detect=auto_detect,
+                    )
                     self._send_json(info)
                     return
                 if parsed.path == "/api/scan-layouts":
