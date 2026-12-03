@@ -20,6 +20,7 @@ from rf2camtool import tracks as rf2_tracks
 
 DEFAULT_SPACING_M = 240.0
 RF2_MAX_TRACKING_CAMS = 512
+RF2_MAX_STATIC_CAMS = 512
 SWAP_NEAR_MARGIN_M = 2.0
 
 
@@ -2834,6 +2835,35 @@ def _pick_hairpin_safe_act_wp(track: AIWTrack, start_wp: int, max_fwd_wps: int) 
     return start_wp % n
 
 
+def _pick_hairpin_safe_act_wp_around(
+    track: AIWTrack,
+    swp: int,
+    target_off: int,
+    lo_off: int,
+    hi_off: int,
+    max_offset_wps: int,
+) -> int:
+    """Find an activation waypoint near swp + target_off (within [lo_off, hi_off]) with clean non-local clearance."""
+    n = len(track.pts)
+    road_max = np.maximum(track.width[:, 0], track.width[:, 1])
+    far_max = np.maximum(track.width[:, 2], track.width[:, 3])
+    half_ws = np.minimum(far_max, road_max + 2.5)
+    base_off = max(lo_off, min(hi_off, target_off))
+    offsets = [0]
+    for d in range(1, max(0, max_offset_wps) + 1):
+        offsets.extend((d, -d))
+    for delta in offsets:
+        cand_off = base_off + delta
+        if cand_off < lo_off or cand_off > hi_off:
+            continue
+        w = (swp + cand_off) % n
+        r_min = float(half_ws[w]) + 2.5
+        d_other = compute_nonlocal_clearance(track.pts[w], w, track, local_arc_guard=35.0)
+        if d_other > r_min + 4.2:
+            return w
+    return (swp + base_off) % n
+
+
 def _build_helicam_pass(
     track: AIWTrack,
     geom: rf2_gmt.SpatialTrackGeometry,
@@ -2853,17 +2883,12 @@ def _build_helicam_pass(
     wstep = track.wp_step_m
     swp = int(start_wp) % n
     ewp = int(end_wp) % n
-    raw_span_wps = (ewp - swp) % n
-    if raw_span_wps < 4:
-        raw_span_wps = max(8, n // 2)
-
-    awp = _pick_hairpin_safe_act_wp(track, swp, min(8, raw_span_wps // 4))
-    span_wps = (ewp - awp) % n
+    span_wps = (ewp - swp) % n
     if span_wps < 4:
-        span_wps = raw_span_wps
+        span_wps = max(8, n // 2)
     span_m = float(span_wps * wstep)
 
-    # Intercept sweep: start ~16% ahead of activation and end at ~78% so car closes on and passes heli cleanly.
+    # Intercept sweep: start ~16% into sector and end at ~78% so car closes on and passes heli cleanly.
     k_anchors = max(3, min(7, int(round(span_m / 110.0)) + 1))
     start_frac, end_frac = 0.16, 0.78
     profiles = [
@@ -2878,7 +2903,7 @@ def _build_helicam_pass(
         anchor_cars: list[np.ndarray] = []
         for k in range(k_anchors):
             frac = start_frac + (end_frac - start_frac) * (k / max(1, k_anchors - 1))
-            wi = (awp + int(round(frac * span_wps))) % n
+            wi = (swp + int(round(frac * span_wps))) % n
             p_road = track.pts[wi]
             lat = track.lat_left[wi]
             car_tgt = (p_road + np.array([0.0, 0.85, 0.0])).astype(np.float32)
@@ -2923,7 +2948,7 @@ def _build_helicam_pass(
         vis_ok = 0
         for ci, cp in enumerate(c_pts):
             cfrac = start_frac + (end_frac - start_frac) * (ci / max(1, m_pts - 1))
-            wi_c = (awp + int(round(cfrac * span_wps))) % n
+            wi_c = (swp + int(round(cfrac * span_wps))) % n
             car_tgt = (track.pts[wi_c] + np.array([0.0, 0.85, 0.0])).astype(np.float32)
             if geom.is_segment_visible(np.asarray(cp, dtype=np.float32), car_tgt):
                 vis_ok += 1
@@ -2945,12 +2970,47 @@ def _build_helicam_pass(
         mov_rate = round(float(np.clip((path_len / max(span_m, 40.0)) * 0.82, 0.40, 0.65)), 4)
         heli_flags1 = (1 if auto_zoom else 0) | 2
 
+    # Place beginning / middle / end activation points symmetrically inside [swp .. swp + span_wps]
+    if span_wps < 6:
+        act_fracs: tuple[float, ...] = (0.50,)
+    elif span_m < 140.0 or span_wps < 12:
+        act_fracs = (0.25, 0.75)
+    else:
+        act_fracs = (0.16, 0.50, 0.84)
+
+    k_act = len(act_fracs)
+    max_off = min(6, max(1, span_wps // 12))
+    act_wps: list[int] = []
+    prev_off = 0
+    for i, f_i in enumerate(act_fracs):
+        target_off = int(round(f_i * span_wps))
+        lo_off = (prev_off + 1) if i > 0 else (1 if k_act > 1 else 0)
+        hi_off = span_wps - (k_act - i)
+        w = _pick_hairpin_safe_act_wp_around(track, swp, target_off, lo_off, hi_off, max_off)
+        act_wps.append(w)
+        prev_off = (w - swp) % n
+
+    activation_points: list[ActivationPoint] = []
+    first_r_safe = 14.0
+    first_d_other = 999.0
+    for pt_i, w in enumerate(act_wps):
+        pt_p = track.pts[w].copy()
+        r_min_w = float(
+            min(max(track.width[w, 2], track.width[w, 3]), max(track.width[w, 0], track.width[w, 1]) + 2.5)
+        ) + 2.5
+        d_other_w = compute_nonlocal_clearance(pt_p, w, track, local_arc_guard=35.0)
+        r_safe_w = max(r_min_w, min(14.0, d_other_w - 4.0))
+        if pt_i == 0:
+            first_r_safe = r_safe_w
+            first_d_other = d_other_w
+        activation_points.append(
+            ActivationPoint(pos=pt_p, radius=float(r_safe_w), wp_idx=w, radius_is_manual=False)
+        )
+
     pos = ctrl_arr[0].copy()
+    awp = act_wps[0]
     act_p = track.pts[awp].copy()
     aim = act_p + np.array([0.0, 0.85, 0.0])
-    r_min = float(min(max(track.width[awp, 2], track.width[awp, 3]), max(track.width[awp, 0], track.width[awp, 1]) + 2.5)) + 2.5
-    d_other = compute_nonlocal_clearance(act_p, awp, track, local_arc_guard=35.0)
-    r_safe = max(r_min, min(14.0, d_other - 4.0))
 
     gy0 = geom.sample_ground_y(float(pos[0]), float(pos[2]), float(track.pts[awp, 1]), max_delta=45.0)
     dy_ground = float(pos[1] - gy0) if gy0 is not None else float(altitude)
@@ -2965,10 +3025,10 @@ def _build_helicam_pass(
         pos=pos,
         aim=aim,
         act_pos=act_p,
-        act_radius=float(r_safe),
+        act_radius=float(first_r_safe),
         act_wp=awp,
-        seg_start_wp=awp,
-        seg_end_wp=(awp + span_wps) % n,
+        seg_start_wp=swp,
+        seg_end_wp=ewp,
         fov_min=38.0,
         fov_max=26.0,
         flags1=heli_flags1,
@@ -2978,7 +3038,7 @@ def _build_helicam_pass(
         dy_road=dy_road,
         horiz_dist=h_dist,
         vis_span_m=round(span_m, 1),
-        hairpin_clearance=d_other,
+        hairpin_clearance=first_d_other,
         is_hairpin=bool(track.is_hairpin[awp]),
         is_village=False,
         foliage_hits=0,
@@ -2987,6 +3047,7 @@ def _build_helicam_pass(
         control_points=ctrl_pts,
         min_fov=7.0,
         max_zoom_factor=0.035,
+        activation_points=activation_points,
     )
 
 
@@ -3085,9 +3146,13 @@ def _blend_tv_helicam(
             continue
         for i in range(0, m - run_len + 1):
             sub = tv_placed[i : i + run_len]
-            swp = sub[0].act_wp
-            ewp = tv_placed[(i + run_len) % m].act_wp
+            swp = sub[0].seg_start_wp
+            ewp = tv_placed[(i + run_len) % m].seg_start_wp
             span_wps = (ewp - swp) % n
+            if span_wps <= 4:
+                swp = sub[0].act_wp
+                ewp = tv_placed[(i + run_len) % m].act_wp
+                span_wps = (ewp - swp) % n
             if span_wps <= 4:
                 continue
             span_m = float(span_wps * wstep)
@@ -3110,8 +3175,11 @@ def _blend_tv_helicam(
         guard_idxs = set(range(max(0, a - 1), min(m, b + 1)))
         if guard_idxs & covered_idxs:
             continue
-        swp = tv_placed[a].act_wp
-        ewp = tv_placed[b % m].act_wp
+        swp = tv_placed[a].seg_start_wp
+        ewp = tv_placed[b % m].seg_start_wp
+        if ((ewp - swp) % n) <= 4:
+            swp = tv_placed[a].act_wp
+            ewp = tv_placed[b % m].act_wp
         span_m = float(((ewp - swp) % n) * wstep)
         chosen_runs.append((a, b))
         covered_idxs |= idxs
@@ -3129,8 +3197,11 @@ def _blend_tv_helicam(
     while i < m:
         if i in run_by_start:
             b = run_by_start[i]
-            swp = tv_placed[i].act_wp
-            ewp = tv_placed[b % m].act_wp
+            swp = tv_placed[i].seg_start_wp
+            ewp = tv_placed[b % m].seg_start_wp
+            if ((ewp - swp) % n) <= 4:
+                swp = tv_placed[i].act_wp
+                ewp = tv_placed[b % m].act_wp
             span_wps = (ewp - swp) % n
             mid_wps = np.array([(swp + k) % n for k in range(max(1, span_wps))], dtype=np.int32)
             mean_k = float(np.mean(track.kappa[mid_wps]))
@@ -3518,9 +3589,12 @@ def regenerate_selected_sectors(
         j = i
         while j < m and rot_cams[j].name in selected_names:
             j += 1
-        swp = rot_cams[i].act_wp
+        swp = rot_cams[i].seg_start_wp
         next_c = rot_cams[j % m]
-        ewp = next_c.act_wp
+        ewp = next_c.seg_start_wp
+        if ((ewp - swp) % n) < 2:
+            swp = rot_cams[i].act_wp
+            ewp = next_c.act_wp
         runs.append((swp, ewp))
         i = j
 
@@ -3653,18 +3727,6 @@ def regenerate_selected_sectors(
     merged = kept_cams + new_sector_cams
     merged.sort(key=lambda c: c.act_wp)
     _finalize_activation_layout(track, merged)
-
-    max_span_wps = max(8, int(round(900.0 / track.wp_step_m)))
-    if len(merged) >= 2:
-        for idx, cam in enumerate(merged):
-            next_awp = merged[(idx + 1) % len(merged)].act_wp
-            sp_w = (next_awp - cam.act_wp) % n
-            if sp_w <= 0:
-                sp_w = min(n, max_span_wps)
-            sp_w = max(8, min(sp_w, max_span_wps))
-            cam.seg_start_wp = cam.act_wp
-            cam.seg_end_wp = (cam.act_wp + sp_w) % n
-            cam.vis_span_m = round(sp_w * track.wp_step_m, 1)
 
     params_used = {
         "preset": pkey,

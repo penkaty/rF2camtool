@@ -545,6 +545,7 @@ def write_html_review(
 
 def render_studio_html(payload: dict) -> str:
     """Render the self-contained interactive camera studio HTML from a studio payload dict."""
+    from rf2camtool import cam_gen
     track_name = str(payload.get("display_name") or "rF2 Camera Studio")
     init_group = int(payload.get("active_group") or 1)
     if init_group not in (1, 2, 3, 4):
@@ -582,6 +583,10 @@ def render_studio_html(payload: dict) -> str:
   .group-tabs {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }}
   .gbtn {{ background: #0d1117; color: #8b949e; border: 1px solid #30363d; border-radius: 5px; padding: 4px 4px; font-size: 11px; cursor: pointer; font-weight: 600; }}
   .gbtn.active {{ background: #1f6feb; color: #fff; border-color: #58a6ff; }}
+  .pool-counter-bar {{ display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }}
+  .pool-pill {{ background: rgba(13,17,23,0.85); color: #8b949e; border: 1px solid #30363d; border-radius: 5px; padding: 3px 6px; font-size: 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: help; }}
+  .pool-pill.warn {{ color: #e3b341; border-color: #9e6a03; background: rgba(158,106,3,0.16); }}
+  .pool-pill.over {{ color: #ff7b72; border-color: #f85149; background: rgba(248,81,73,0.18); font-weight: 600; }}
   .hdr {{ padding: 8px 12px; border-bottom: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; gap: 8px; }}
   .hdr h1 {{ margin: 0 0 2px; font-size: 13px; font-weight: 600; }}
   .stats {{ font-size: 11px; color: #8b949e; line-height: 1.35; }}
@@ -734,6 +739,10 @@ def render_studio_html(payload: dict) -> str:
     </div>
     <div class="group-tabs">
       {gbtn_html}
+    </div>
+    <div id="poolCounterBar" class="pool-counter-bar" title="">
+      <span id="poolTrackPill" class="pool-pill">Tracking: 0/512 (512 free)</span>
+      <span id="poolStaticPill" class="pool-pill">Static: 0/512 (512 free)</span>
     </div>
   </div>
   <div class="hdr">
@@ -1213,6 +1222,9 @@ let overrides = groupOverrides[String(ACTIVE_GROUP)] || {{}};
 let studioHistory = {{ stack: [], index: -1, savedIndex: -1 }};
 let draftMeta = buildDraftMetaFromPayload(DATA, ACTIVE_GROUP);
 const MAX_HISTORY_STEPS = 80;
+const RF2_MAX_TRACKING_CAMS = {int(cam_gen.RF2_MAX_TRACKING_CAMS)};
+const RF2_MAX_STATIC_CAMS = {int(cam_gen.RF2_MAX_STATIC_CAMS)};
+const RF2_POOL_WARN_FREE = 32;
 let filterMode = "all";
 let searchQ = "";
 let selectedIdx = 0;
@@ -1771,6 +1783,109 @@ function interpolatePathJS(anchors, samplesPerSeg = 4, maxPoints = 32) {{
   return out;
 }}
 
+function computeGlobalCameraPoolCounts() {{
+  const seen = new Map();
+  const byGroup = {{}};
+  for (const g of [1, 2, 3, 4]) {{
+    const k = String(g);
+    const list = Array.isArray(groupCams[k]) ? groupCams[k] : (g === ACTIVE_GROUP ? cams : []);
+    const ovMap = groupOverrides[k] || (g === ACTIVE_GROUP ? overrides : {{}});
+    let gTrack = 0;
+    let gStatic = 0;
+    for (let idx = 0; idx < list.length; idx++) {{
+      const c = list[idx];
+      if (!c) continue;
+      const ov = c.name ? ovMap[c.name] : null;
+      if (ov?.delete) continue;
+      const effType = ((ov?.type || c.type || "TrackingCam") === "StaticCam") ? "StaticCam" : "TrackingCam";
+      if (effType === "StaticCam") gStatic += 1;
+      else gTrack += 1;
+      const key = c.name || `__anon_${{k}}_${{idx}}`;
+      let entry = seen.get(key);
+      if (!entry) {{
+        entry = {{ type: effType, groups: new Set() }};
+        seen.set(key, entry);
+      }}
+      entry.groups.add(g);
+    }}
+    byGroup[k] = {{ tracking: gTrack, static: gStatic }};
+  }}
+  let tracking = 0;
+  let staticCams = 0;
+  let shared = 0;
+  for (const entry of seen.values()) {{
+    if (entry.type === "StaticCam") staticCams += 1;
+    else tracking += 1;
+    if (entry.groups.size >= 2) shared += 1;
+  }}
+  return {{
+    tracking,
+    static: staticCams,
+    trackingLimit: RF2_MAX_TRACKING_CAMS,
+    staticLimit: RF2_MAX_STATIC_CAMS,
+    trackingFree: RF2_MAX_TRACKING_CAMS - tracking,
+    staticFree: RF2_MAX_STATIC_CAMS - staticCams,
+    shared,
+    byGroup,
+  }};
+}}
+
+function refreshPoolCounter() {{
+  const bar = document.getElementById("poolCounterBar");
+  const trackEl = document.getElementById("poolTrackPill");
+  const staticEl = document.getElementById("poolStaticPill");
+  if (!bar || !trackEl || !staticEl) return;
+  const pool = computeGlobalCameraPoolCounts();
+  const fmtPill = (label, used, limit, free) => (
+    free >= 0
+      ? `${{label}}: ${{used}}/${{limit}} (${{free}} free)`
+      : `${{label}}: ${{used}}/${{limit}} (+${{-free}} over)`
+  );
+  const applyState = (el, used, limit, free) => {{
+    el.classList.toggle("over", used >= limit);
+    el.classList.toggle("warn", free > 0 && free <= RF2_POOL_WARN_FREE);
+  }};
+  trackEl.textContent = fmtPill("Tracking", pool.tracking, pool.trackingLimit, pool.trackingFree);
+  staticEl.textContent = fmtPill("Static", pool.static, pool.staticLimit, pool.staticFree);
+  applyState(trackEl, pool.tracking, pool.trackingLimit, pool.trackingFree);
+  applyState(staticEl, pool.static, pool.staticLimit, pool.staticFree);
+
+  const lines = [
+    "Global active .cam pools (all 4 groups, shared cameras counted once; flightpath = 1 TrackingCam):",
+    `• TrackingCam: ${{pool.tracking}}/${{pool.trackingLimit}} (${{pool.trackingFree >= 0 ? `${{pool.trackingFree}} free` : `${{-pool.trackingFree}} OVER LIMIT`}})`,
+    `• StaticCam: ${{pool.static}}/${{pool.staticLimit}} (${{pool.staticFree >= 0 ? `${{pool.staticFree}} free` : `${{-pool.staticFree}} OVER LIMIT`}})`,
+    `• Shared active cameras deduplicated: ${{pool.shared}}`,
+    "Per-group active breakdown:",
+    ...[1, 2, 3, 4].map(g => {{
+      const bg = pool.byGroup[String(g)] || {{ tracking: 0, static: 0 }};
+      return `  G${{g}}: ${{bg.tracking}} tracking, ${{bg.static}} static`;
+    }}),
+  ];
+  if (pool.trackingFree < 0 || pool.staticFree < 0) {{
+    lines.push("WARNING: rFactor 2 silently ignores cameras past the 512 limit in file order!");
+  }}
+  const tip = lines.join("\\n");
+  bar.title = tip;
+  trackEl.title = tip;
+  staticEl.title = tip;
+}}
+
+function confirmCameraPoolLimit(targetType, delta = 1) {{
+  if (delta <= 0) return true;
+  const pool = computeGlobalCameraPoolCounts();
+  const isStatic = targetType === "StaticCam";
+  const used = isStatic ? pool.static : pool.tracking;
+  const limit = isStatic ? pool.staticLimit : pool.trackingLimit;
+  const nextUsed = used + delta;
+  if (nextUsed <= limit) return true;
+  const over = nextUsed - limit;
+  const label = isStatic ? "StaticCam" : "TrackingCam";
+  return confirm(
+    `${{label}} pool limit reached (${{nextUsed}}/${{limit}}, +${{over}} over rF2's ${{limit}} pool limit).\\n\\n` +
+    `rFactor 2 silently ignores cameras past ${{limit}} in file order. Continue anyway?`
+  );
+}}
+
 function refreshHeaderAndSummary() {{
   const banner = document.getElementById("groupBanner");
   banner.className = `group-banner g${{ACTIVE_GROUP}}`;
@@ -1799,6 +1914,7 @@ function refreshHeaderAndSummary() {{
     (nHeli ? ` · Heli: ${{nHeli}}` : "") +
     ` · Shared: ${{nShared}}` +
     (cams.length ? ` · MinHP: <b>${{minClr.toFixed(1)}}m</b>` : "");
+  refreshPoolCounter();
 }}
 
 document.getElementById("btnToggleRegen").addEventListener("click", () => openRegenWizard("full"));
@@ -2235,6 +2351,7 @@ function recomputeGroupCountsFromClient() {{
     const g = b.dataset.g;
     b.textContent = `G${{g}} (${{GROUP_COUNTS[g] ?? 0}})`;
   }});
+  refreshPoolCounter();
 }}
 
 function syncCameraAcrossGroups(camName, sourceGroup = ACTIVE_GROUP) {{
@@ -3353,11 +3470,11 @@ async function writeAiwSectors() {{
   const b = getSectorBoundariesWp(secInfo);
   const summary = (secInfo.sectors || []).map(s => `${{s.label}}=${{(Number(s.len_m) / 1000).toFixed(3)}}km`).join(" · ");
   const aiwLabel = DATA.aiw_path || "track .AIW";
-  if (!confirm(`Write timing sectors to:\n${{aiwLabel}}\n\n${{summary}}\n\nA .bak backup will be created if not already present.`)) {{
+  if (!confirm(`Write timing sectors to:\n${{aiwLabel}}\nand matching xsector GMT files in the track GMT folder.\n\n${{summary}}\n\n.bak backups will be created if not already present.`)) {{
     return;
   }}
   const statusEl = document.getElementById("ovCount");
-  statusEl.textContent = "Writing timing sectors to .AIW...";
+  statusEl.textContent = "Writing timing sectors to .AIW & xsector GMTs...";
   try {{
     const r = await fetch("/api/write-aiw-sectors", {{
       method: "POST",
@@ -3375,8 +3492,15 @@ async function writeAiwSectors() {{
     updateSectorEditBarUI();
     syncActiveHistorySnapshot();
     updateHistoryUI();
-    const masNote = res.source_kind === "mas" ? " (extracted cache .AIW updated; repack .MAS if distributing)" : "";
-    statusEl.innerHTML = `<span style="color:#3fb950;">Saved timing sectors to .AIW${{masNote}}: ${{res.aiw_path}}</span>`;
+    const masNote = res.source_kind === "mas" ? " (extracted cache .AIW/GMT updated; repack .MAS if distributing)" : "";
+    const gmtNames = (res.gmt_updated || []).map(g => g.filename || g.object).filter(Boolean);
+    const gmtNote = gmtNames.length
+      ? ` + ${{gmtNames.length}} GMT(s): ${{gmtNames.join(", ")}}`
+      : " (no matching xsector GMTs found)";
+    const warnNote = (res.gmt_warnings && res.gmt_warnings.length)
+      ? ` · <span style="color:#d29922;">GMT warnings: ${{res.gmt_warnings.join("; ")}}</span>`
+      : "";
+    statusEl.innerHTML = `<span style="color:#3fb950;">Saved timing sectors to .AIW${{gmtNote}}${{masNote}}: ${{res.aiw_path}}</span>${{warnNote}}`;
   }} catch (err) {{
     statusEl.innerHTML = `<span style="color:#f85149;">Write .AIW error: ${{err}}</span>`;
   }}
@@ -3518,6 +3642,39 @@ function resolveCircuitActiveCamera(carPos) {{
   return best;
 }}
 
+function getContiguousCameraSegment(cam, pointIdx = 0) {{
+  const pts = cam ? getActivationPoints(cam) : [];
+  const ap = pts[pointIdx] || pts[0] || {{}};
+  const fallback = {{ segS: ap.seg_s ?? cam?.seg_s ?? 0, segE: ap.seg_e ?? cam?.seg_e ?? 0 }};
+  if (!cam) return fallback;
+  const anchors = getSortedNonDeletedAnchors();
+  const L = anchors.length;
+  if (!L) return fallback;
+  const posIdx = anchors.findIndex(a => a.c.idx === cam.idx && a.pointIdx === pointIdx);
+  if (posIdx < 0) return fallback;
+  let lo = posIdx;
+  let steps = 0;
+  while (steps < L - 1) {{
+    const prev = (lo - 1 + L) % L;
+    if (prev === posIdx || anchors[prev].c.idx !== cam.idx) break;
+    lo = prev;
+    steps += 1;
+  }}
+  let hi = posIdx;
+  while (steps < L - 1) {{
+    const next = (hi + 1) % L;
+    if (next === lo || anchors[next].c.idx !== cam.idx) break;
+    hi = next;
+    steps += 1;
+  }}
+  const loPt = getActivationPoints(anchors[lo].c)[anchors[lo].pointIdx];
+  const hiPt = getActivationPoints(anchors[hi].c)[anchors[hi].pointIdx];
+  return {{
+    segS: loPt?.seg_s ?? fallback.segS,
+    segE: hiPt?.seg_e ?? fallback.segE,
+  }};
+}}
+
 function prefetchNextCameraMesh(activeCamIdx, activePointIdx) {{
   if (location.protocol === "file:") return;
   const anchors = getSortedNonDeletedAnchors();
@@ -3613,9 +3770,7 @@ function applyCircuitLapPosition(rawFrac, {{ wrap = false, now = performance.now
       }}
       prefetchNextCameraMesh(win.camIdx, win.pointIdx);
     }}
-    const ap = win.point || getActivationPoints(win.cam)[0] || {{ seg_s: win.cam.seg_s, seg_e: win.cam.seg_e }};
-    const segS = ap.seg_s ?? win.cam.seg_s ?? 0;
-    const segE = ap.seg_e ?? win.cam.seg_e ?? 0;
+    const {{ segS, segE }} = getContiguousCameraSegment(win.cam, win.pointIdx);
     const spanWps = ((segE - segS) % N_WP + N_WP) % N_WP;
     const deltaWps = ((state.wpFloat - segS) % N_WP + N_WP) % N_WP;
     const camFrac = Math.max(0, Math.min(1, deltaWps / Math.max(spanWps, 8)));
@@ -3891,8 +4046,12 @@ function computeEyeAndTarget(c) {{
   const dz = p3d ? p3d.dz : (Number(ov.dz !== undefined ? ov.dz : document.getElementById("ovDz").value) || 0);
   const pts = getActivationPoints(c);
   const ap = pts[selectedActivationPointIdx] || pts[0] || {{ seg_s: c.seg_s, seg_e: c.seg_e }};
-  const segS = ap.seg_s ?? c.seg_s;
-  const segE = ap.seg_e ?? c.seg_e;
+  const hasFlightpath = Boolean(c.ctrl_pts && c.ctrl_pts.length >= 2);
+  const segBounds = hasFlightpath
+    ? getContiguousCameraSegment(c, selectedActivationPointIdx)
+    : {{ segS: ap.seg_s ?? c.seg_s, segE: ap.seg_e ?? c.seg_e }};
+  const segS = segBounds.segS;
+  const segE = segBounds.segE;
   const spanWps = ((segE - segS) % N_WP + N_WP) % N_WP;
   const frac = (parseFloat(document.getElementById("carScrub").value) || 0) / 100.0;
   const carWp = circuitCarWpOverride !== null
@@ -4881,12 +5040,26 @@ document.getElementById("btnBulkDel").addEventListener("click", () => {{
   }}
   updateSwapRisk();
   commitHistory("Bulk delete cameras");
+  refreshHeaderAndSummary();
   if (cams[selectedIdx]) updateActivationPointInspector(cams[selectedIdx]);
   renderList();
   draw();
   renderPeek();
 }});
 document.getElementById("btnBulkRestore").addEventListener("click", () => {{
+  const seenNames = new Set();
+  let addTrack = 0;
+  let addStatic = 0;
+  for (const idx of selectedIdxs) {{
+    const c = cams[idx];
+    if (!c || !overrides[c.name]?.delete || seenNames.has(c.name)) continue;
+    seenNames.add(c.name);
+    const effType = (overrides[c.name]?.type || c.type || "TrackingCam") === "StaticCam" ? "StaticCam" : "TrackingCam";
+    if (effType === "StaticCam") addStatic += 1;
+    else addTrack += 1;
+  }}
+  if (addTrack > 0 && !confirmCameraPoolLimit("TrackingCam", addTrack)) return;
+  if (addStatic > 0 && !confirmCameraPoolLimit("StaticCam", addStatic)) return;
   for (const idx of selectedIdxs) {{
     const c = cams[idx];
     if (c && overrides[c.name]) {{
@@ -4896,6 +5069,7 @@ document.getElementById("btnBulkRestore").addEventListener("click", () => {{
   }}
   updateSwapRisk();
   commitHistory("Bulk restore cameras");
+  refreshHeaderAndSummary();
   if (cams[selectedIdx]) updateActivationPointInspector(cams[selectedIdx]);
   renderList();
   draw();
@@ -5603,6 +5777,7 @@ function toggleAddCameraMode(on) {{
 
 async function createCameraAt(wx, wz) {{
   if (!DATA.loaded || !DATA.track_wp_xyz?.length) return;
+  if (!confirmCameraPoolLimit("TrackingCam", 1)) return;
   const actWp = nearestWp(wx, wz);
   const road = wpPoint(actWp);
   const height = Math.max(0.5, Math.min(120, Number(DATA.gen_params?.eye_height) || 1.8));
@@ -5675,6 +5850,7 @@ document.getElementById("btnClearPath").addEventListener("click", () => {{
   renderPeek();
 }});
 document.getElementById("btnNewFpCam").addEventListener("click", () => {{
+  if (!confirmCameraPoolLimit("TrackingCam", 1)) return;
   const c0 = cams[selectedIdx] || {{ pos: DATA.track_xyz[0], act: DATA.track_xyz[0], act_wp: 0, rad: 14, fov: 34 }};
   const newIdx = cams.length;
   const wp = c0.act_wp || 0;
@@ -5796,11 +5972,22 @@ document.getElementById("carScrub").addEventListener("input", () => {{
     if (hasPending3dEdit()) discardPending3dEdit(false);
     const c = cams[selectedIdx];
     if (!c) return;
+    if (id === "ovType") {{
+      const newType = document.getElementById("ovType").value;
+      const curType = (overrides[c.name]?.type || c.type || "TrackingCam") === "StaticCam" ? "StaticCam" : "TrackingCam";
+      if (newType !== curType && !overrides[c.name]?.delete) {{
+        if (!confirmCameraPoolLimit(newType, 1)) {{
+          document.getElementById("ovType").value = curType;
+          return;
+        }}
+      }}
+    }}
     if (id === "ovMovRate") c.mov_rate = parseFloat(document.getElementById("ovMovRate").value) || 0;
     if (id === "ovFov") {{ manualWheelFov = false; c.fov = parseFloat(document.getElementById("ovFov").value) || c.fov; }}
     if (id === "ovMinFov") c.min_fov = parseFloat(document.getElementById("ovMinFov").value) || 5.0;
     queueOverride(c);
     commitHistory(`Edit ${{id}}`, {{ coalesceKey: `inp_${{id}}_${{c.name}}` }});
+    if (id === "ovType") refreshHeaderAndSummary();
     updateSelectedMetrics(c);
     document.getElementById("selSub").textContent = `${{c.type}} · km ${{c.km.toFixed(3)}} · ${{c.tier}} · Group ${{ACTIVE_GROUP}}`;
     renderList();
@@ -5948,10 +6135,16 @@ document.getElementById("btnDiscardAll").addEventListener("click", discardAllStu
 document.getElementById("btnDelCam").addEventListener("click", () => {{
   const c = cams[selectedIdx];
   if (!c) return;
-  overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: !(overrides[c.name]?.delete) }};
+  const isCurrentlyDel = Boolean(overrides[c.name]?.delete);
+  if (isCurrentlyDel) {{
+    const cType = (overrides[c.name]?.type || c.type || "TrackingCam") === "StaticCam" ? "StaticCam" : "TrackingCam";
+    if (!confirmCameraPoolLimit(cType, 1)) return;
+  }}
+  overrides[c.name] = {{ ...(overrides[c.name] || {{}}), delete: !isCurrentlyDel }};
   syncCameraAcrossGroups(c.name, ACTIVE_GROUP);
   updateSwapRisk();
   commitHistory(overrides[c.name].delete ? "Delete camera" : "Restore camera");
+  refreshHeaderAndSummary();
   updateActivationPointInspector(c);
   renderList();
   draw();
@@ -6874,7 +7067,7 @@ class ViewerSession:
             }
 
     def write_aiw_sectors(self, payload: dict) -> dict:
-        from rf2camtool import cam_gen
+        from rf2camtool import cam_gen, gmt as rf2_gmt
 
         if self.track is None or self.layout is None:
             raise RuntimeError("Write Timing Sectors to .AIW requires a loaded track.")
@@ -6882,10 +7075,20 @@ class ViewerSession:
         if not isinstance(raw_b, list) or len(raw_b) != 3:
             raise ValueError("boundaries_wp must be a 3-element list of waypoint indices (S/F, S2, S3).")
         with self.lock:
+            prev_sf_wp = int(cam_gen.get_track_timing_sectors(self.track).get("sf_wp", 0))
+            next_b = (int(raw_b[0]), int(raw_b[1]), int(raw_b[2]))
             res = cam_gen.write_aiw_timing_sectors(
                 self.layout.aiw_path,
                 self.track,
-                (int(raw_b[0]), int(raw_b[1]), int(raw_b[2])),
+                next_b,
+                make_backup=True,
+            )
+            gmt_res = rf2_gmt.update_timing_xsector_gmts(
+                self.layout.scn_path,
+                self.layout.gmt_dirs,
+                self.track,
+                next_b,
+                update_finish=(next_b[0] != prev_sf_wp),
                 make_backup=True,
             )
             self.track.timing_sectors = res["sectors"]
@@ -6901,6 +7104,9 @@ class ViewerSession:
                 "source_kind": self.layout.source_kind,
                 "sectors": res["sectors"],
                 "aiw_sectors": res["sectors"],
+                "gmt_updated": gmt_res["updated"],
+                "gmt_skipped": gmt_res["skipped"],
+                "gmt_warnings": gmt_res["warnings"],
             }
 
     def get_group_cameras(self, group: int) -> dict:

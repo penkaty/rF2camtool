@@ -8,7 +8,7 @@ import re
 import struct
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -80,27 +80,42 @@ def _parse_gmt_submeshes(data: bytes, nv: int, ni: int) -> list[tuple[int, int, 
     return submeshes
 
 
-def _read_gmt_raw_buffers(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
-    """Return full float vertex buffer (nv, stride//4), triangle indices (M, 3), and byte stride."""
+def _read_gmt_raw_buffers_with_layout(
+    path: Path,
+) -> tuple[bytes, np.ndarray, np.ndarray, int, int, int, int, int, int, int, list[tuple[int, int, int, int]]]:
+    """Read raw GMT3 bytes plus decoded vertex/index buffers and binary layout offsets."""
+    empty = (
+        b"",
+        np.empty((0, 0), dtype=np.float32),
+        np.empty((0, 3), dtype=np.int32),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        [],
+    )
     data = path.read_bytes()
     if len(data) < 368:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
+        return empty
 
     u0, u1 = struct.unpack_from("<2I", data, 0)
     end_off = 4 + u0
     if end_off > len(data) or end_off < 368:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
+        return empty
 
     nv, voff, ni, ioff = struct.unpack_from("<4I", data, 316)
     if nv == 0 or ni < 3 or (ni % 3) != 0 or ioff <= voff:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
+        return empty
 
     vert_bytes = ioff - voff
     if vert_bytes % nv != 0:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
+        return empty
     stride = vert_bytes // nv
     if stride < 12 or (stride % 4) != 0:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
+        return empty
 
     b_vals = struct.unpack_from("<6f", data, 200)
     bmin = np.array(b_vals[:3], dtype=np.float32)
@@ -130,7 +145,7 @@ def _read_gmt_raw_buffers(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
             seen_cands.add(c)
             cands.append(c)
 
-    best: tuple[float, np.ndarray, np.ndarray] | None = None
+    best: tuple[float, np.ndarray, np.ndarray, int, int, int] | None = None
     n_floats = stride // 4
     for vert_start, idx_start, isz in cands:
         v_raw = np.frombuffer(data, dtype="<f4", count=nv * n_floats, offset=vert_start).reshape(nv, n_floats)
@@ -164,13 +179,19 @@ def _read_gmt_raw_buffers(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
 
         tris = np.ascontiguousarray(idx.reshape(-1, 3), dtype=np.int32)
         if best is None or bbox_err < best[0]:
-            best = (bbox_err, v_raw, tris)
+            best = (bbox_err, v_raw, tris, vert_start, idx_start, isz)
         if bbox_err < 0.05:
             break
 
     if best is None:
-        return np.empty((0, 0), dtype=np.float32), np.empty((0, 3), dtype=np.int32), 0
-    return best[1], best[2], stride
+        return empty
+    return data, best[1], best[2], stride, best[3], best[4], best[5], end_off, nv, ni, submeshes
+
+
+def _read_gmt_raw_buffers(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
+    """Return full float vertex buffer (nv, stride//4), triangle indices (M, 3), and byte stride."""
+    _data, v_raw, tris, stride, *_rest = _read_gmt_raw_buffers_with_layout(path)
+    return v_raw, tris, stride
 
 
 def read_gmt_mesh(path: Path, pos_offset: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -1349,6 +1370,246 @@ def build_or_load_track_geometry(
         flush=True,
     )
     return geom
+
+
+def resolve_scn_timing_xobjects(
+    scn_path: Path | None,
+    gmt_dirs: Path | list[Path],
+) -> dict[str, tuple[Path, np.ndarray]]:
+    """Locate timing xObject GMTs (`xfinish`, `xsector1`, `xsector2`) from `.SCN` and `gmt_dirs`."""
+    dirs = [gmt_dirs] if isinstance(gmt_dirs, Path) else list(gmt_dirs)
+    gmt_lookup = _build_gmt_lookup(dirs)
+    found: dict[str, tuple[Path, np.ndarray]] = {}
+    targets = ("xfinish", "xsector1", "xsector2")
+
+    if scn_path is not None and scn_path.exists():
+        text = scn_path.read_text(encoding="latin-1", errors="replace")
+        for name, body in re.findall(r"Instance=([^\s{]+)\s*\{([^}]*)\}", text, re.S):
+            key = name.strip().lower()
+            if key not in targets or key in found:
+                continue
+            pos_off = _parse_pos_offset(body)
+            for m in re.finditer(r"MeshFile=([^\s]+)", body):
+                fn = Path(m.group(1).replace("\\", "/")).name.lower()
+                p = gmt_lookup.get(fn)
+                if p is not None and p.exists():
+                    found[key] = (p, pos_off)
+                    break
+
+    for key in targets:
+        if key not in found:
+            p = gmt_lookup.get(f"{key}.gmt")
+            if p is not None and p.exists():
+                found[key] = (p, np.zeros(3, dtype=np.float32))
+    return found
+
+
+def relocate_timing_xobject_gmt(
+    gmt_path: Path,
+    target_pos: np.ndarray,
+    target_tang: np.ndarray,
+    *,
+    min_width_m: float = 20.0,
+    pos_offset: np.ndarray | None = None,
+    make_backup: bool = True,
+) -> dict[str, Any]:
+    """Relocate and orient a timing xObject GMT3 plane in-place while preserving materials and tail."""
+    (
+        raw_bytes,
+        v_raw,
+        tris,
+        stride,
+        vert_start,
+        _idx_start,
+        _idx_size,
+        _end_off,
+        nv,
+        _ni,
+        submeshes,
+    ) = _read_gmt_raw_buffers_with_layout(gmt_path)
+    if not raw_bytes or v_raw.size == 0 or tris.size == 0 or nv < 3:
+        raise ValueError(f"Unreadable or empty timing xObject GMT: {gmt_path}")
+
+    verts = np.asarray(v_raw[:, :3], dtype=np.float64)
+    old_min = verts.min(axis=0)
+    old_max = verts.max(axis=0)
+    old_mid = 0.5 * (old_min + old_max)
+
+    c_new = np.asarray(target_pos, dtype=np.float64).copy()
+    if pos_offset is not None:
+        c_new = c_new - np.asarray(pos_offset, dtype=np.float64)
+    new_center = np.array([c_new[0], c_new[1] + 2.0, c_new[2]], dtype=np.float64)
+
+    t_xz = np.array([float(target_tang[0]), 0.0, float(target_tang[2])], dtype=np.float64)
+    t_norm = float(np.linalg.norm(t_xz))
+    t_new = (t_xz / t_norm) if t_norm > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    v0, v1, v2 = verts[tris[0, 0]], verts[tris[0, 1]], verts[tris[0, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    n_xz = np.array([fn[0], 0.0, fn[2]], dtype=np.float64)
+    n_norm = float(np.linalg.norm(n_xz))
+    if n_norm <= 1e-6 and stride >= 24 and v_raw.shape[1] >= 6:
+        vn = -np.asarray(v_raw[0, 3:6], dtype=np.float64)
+        n_xz = np.array([vn[0], 0.0, vn[2]], dtype=np.float64)
+        n_norm = float(np.linalg.norm(n_xz))
+    n_old = (n_xz / n_norm) if n_norm > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    # Measure lateral span across track and widen if narrower than track + corridors
+    l_old = np.array([-n_old[2], 0.0, n_old[0]], dtype=np.float64)
+    shifted = verts - old_mid[None, :]
+    lat_proj = shifted @ l_old
+    old_width = float(lat_proj.max() - lat_proj.min())
+    target_width = old_width
+    if old_width > 1e-3 and min_width_m > old_width:
+        scale_lat = min_width_m / old_width
+        shifted = shifted + (lat_proj * (scale_lat - 1.0))[:, None] * l_old[None, :]
+        target_width = float(min_width_m)
+
+    # Rotate around Y so n_old maps onto t_new
+    cos_a = float(n_old[0] * t_new[0] + n_old[2] * t_new[2])
+    sin_a = float(n_old[0] * t_new[2] - n_old[2] * t_new[0])
+    r_y = np.array(
+        [
+            [cos_a, 0.0, -sin_a],
+            [0.0, 1.0, 0.0],
+            [sin_a, 0.0, cos_a],
+        ],
+        dtype=np.float64,
+    )
+
+    new_verts = new_center[None, :] + (shifted @ r_y.T)
+    buf = bytearray(raw_bytes)
+
+    v_out = np.array(v_raw, dtype="<f4", copy=True)
+    v_out[:, :3] = new_verts.astype(np.float32)
+    if stride >= 24 and v_out.shape[1] >= 6:
+        norms = np.asarray(v_out[:, 3:6], dtype=np.float64)
+        n_lens = np.linalg.norm(norms, axis=1)
+        if np.all((n_lens >= 0.5) & (n_lens <= 1.5)):
+            rot_n = norms @ r_y.T
+            rot_len = np.maximum(1e-9, np.linalg.norm(rot_n, axis=1, keepdims=True))
+            v_out[:, 3:6] = (rot_n / rot_len).astype(np.float32)
+
+    buf[vert_start : vert_start + nv * stride] = v_out.tobytes()
+
+    bmin = new_verts.min(axis=0)
+    bmax = new_verts.max(axis=0)
+    ctr = 0.5 * (bmin + bmax)
+    radius = float(np.max(np.linalg.norm(new_verts - ctr[None, :], axis=1)))
+    corners = [
+        (bmin[0], bmin[1], bmin[2]),
+        (bmin[0], bmax[1], bmin[2]),
+        (bmax[0], bmax[1], bmin[2]),
+        (bmax[0], bmin[1], bmin[2]),
+        (bmin[0], bmin[1], bmax[2]),
+        (bmin[0], bmax[1], bmax[2]),
+        (bmax[0], bmax[1], bmax[2]),
+        (bmax[0], bmin[1], bmax[2]),
+    ]
+    for box_off in (8, 104):
+        for ci, (cx, cy, cz) in enumerate(corners):
+            struct.pack_into("<3f", buf, box_off + ci * 12, cx, cy, cz)
+    struct.pack_into(
+        "<6f",
+        buf,
+        200,
+        float(bmin[0]),
+        float(bmin[1]),
+        float(bmin[2]),
+        float(bmax[0]),
+        float(bmax[1]),
+        float(bmax[2]),
+    )
+    struct.pack_into("<f3f3f", buf, 224, radius, float(ctr[0]), float(ctr[1]), float(ctr[2]), float(ctr[0]), float(ctr[1]), float(ctr[2]))
+
+    nsub, _suboff, nfaces, _faceoff, nnorm, _normoff = struct.unpack_from("<6I", raw_bytes, 332)
+    face_start = 888 + max(len(submeshes), nsub) * 156
+    norm_start = face_start + nfaces * 32
+    if nsub >= 1 and nfaces == len(tris) and norm_start + nnorm * 16 == vert_start:
+        for fi in range(nfaces):
+            f_off = face_start + fi * 32
+            i0, i1, i2 = struct.unpack_from("<3H", raw_bytes, f_off)
+            if i0 < nv and i1 < nv and i2 < nv:
+                f_verts = new_verts[[i0, i1, i2]]
+                f_ctr = f_verts.mean(axis=0)
+                f_rad = float(np.max(np.linalg.norm(f_verts - f_ctr[None, :], axis=1)))
+                struct.pack_into("<3f", buf, f_off + 16, float(f_ctr[0]), float(f_ctr[1]), float(f_ctr[2]))
+                struct.pack_into("<f", buf, f_off + 28, f_rad)
+        for ni_idx in range(nnorm):
+            n_off = norm_start + ni_idx * 16
+            fn_old = np.array(struct.unpack_from("<3f", raw_bytes, n_off), dtype=np.float64)
+            fn_len = float(np.linalg.norm(fn_old))
+            if fn_len > 1e-6:
+                fn_new = fn_old @ r_y.T
+                fn_new = fn_new / max(1e-9, float(np.linalg.norm(fn_new)))
+                struct.pack_into("<3f", buf, n_off, float(fn_new[0]), float(fn_new[1]), float(fn_new[2]))
+
+    bak_path = gmt_path.with_suffix(gmt_path.suffix + ".bak")
+    if make_backup and not bak_path.exists():
+        bak_path.write_bytes(raw_bytes)
+    gmt_path.write_bytes(bytes(buf))
+
+    return {
+        "path": str(gmt_path),
+        "filename": gmt_path.name,
+        "backup_path": str(bak_path) if bak_path.exists() else "",
+        "old_center": [round(float(v), 3) for v in old_mid],
+        "new_center": [round(float(v), 3) for v in ctr],
+        "width_m": round(target_width, 2),
+    }
+
+
+def update_timing_xsector_gmts(
+    scn_path: Path | None,
+    gmt_dirs: Path | list[Path],
+    track: Any,
+    boundaries_wp: tuple[int, int, int] | list[int],
+    *,
+    update_finish: bool = False,
+    make_backup: bool = True,
+) -> dict[str, Any]:
+    """Relocate `xsector1`, `xsector2` (and optionally `xfinish`) GMTs to match AIW sector boundaries."""
+    n = len(track.pts)
+    sf_wp = int(boundaries_wp[0]) % n
+    s2_wp = int(boundaries_wp[1]) % n
+    s3_wp = int(boundaries_wp[2]) % n
+
+    resolved = resolve_scn_timing_xobjects(scn_path, gmt_dirs)
+    targets: list[tuple[str, int]] = [("xsector1", s2_wp), ("xsector2", s3_wp)]
+    if update_finish:
+        targets.insert(0, ("xfinish", sf_wp))
+
+    updated: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+
+    for key, wp in targets:
+        entry = resolved.get(key)
+        if entry is None:
+            skipped.append(key)
+            continue
+        gmt_path, pos_off = entry
+        w = track.width[wp] if getattr(track, "width", None) is not None else np.zeros(4)
+        dw = track.dwidth[wp] if getattr(track, "dwidth", None) is not None else np.zeros(4)
+        left = max(abs(float(w[0])), abs(float(w[2])), abs(float(dw[0])))
+        right = max(abs(float(w[1])), abs(float(w[3])), abs(float(dw[1])))
+        min_width_m = max(20.0, left + right + 6.0)
+        try:
+            res = relocate_timing_xobject_gmt(
+                gmt_path,
+                track.pts[wp],
+                track.tang[wp],
+                min_width_m=min_width_m,
+                pos_offset=pos_off,
+                make_backup=make_backup,
+            )
+            res["object"] = key
+            res["wp_idx"] = wp
+            updated.append(res)
+        except Exception as exc:
+            warnings.append(f"{key} ({gmt_path.name}): {exc}")
+
+    return {"updated": updated, "skipped": skipped, "warnings": warnings}
 
 
 def main() -> int:

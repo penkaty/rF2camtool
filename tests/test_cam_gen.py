@@ -3956,6 +3956,520 @@ assert.strictEqual(evalIn("studioHistory.stack.length"), histLenBeforeClick + 1)
             proc = subprocess.run([node_exe, str(h_path), str(js_path), json.dumps(ids)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_studio_js_camera_pool_counter_and_limit_confirm(self) -> None:
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not installed")
+
+        n_wp = 10
+        step_m = 50.0
+        track_wp_xyz = [[float(i * step_m), 0.0, 0.0] for i in range(n_wp)]
+        track_s = [float(i * step_m) for i in range(n_wp)]
+
+        def make_cam(idx: int, name: str, ctype: str = "TrackingCam", group: int = 1, groups_mask: int = 1, anchors=None):
+            return {
+                "idx": idx, "name": name, "type": ctype, "group": group, "groups_mask": groups_mask,
+                "pos": [100.0, 6.0, 20.0], "aim": [100.0, 1.0, 0.0],
+                "act": [100.0, 0.0, 0.0], "rad": 30.0, "act_wp": 2, "seg_s": 0, "seg_e": 5,
+                "activation_points": [{"act": [100.0, 0.0, 0.0], "rad": 30.0, "act_wp": 2, "seg_s": 0, "seg_e": 5, "span_m": 250.0}],
+                "km": 0.10, "fov": 38.0, "fov_min": 38.0, "min_fov": 5.0, "max_zoom": 0.1,
+                "clip_near": 0.5, "clip_far": 10000.0, "flags1": 0, "tier": "flightpath" if anchors else "bank",
+                "dy_g": 2.0, "dy_r": 2.0, "h_dist": 20.0, "vis_m": 250.0, "hp_clr": 50.0,
+                "is_hp": False, "is_vil": False, "fol_hits": 0, "mov_rate": 0.04 if anchors else 0.0,
+                "anchors": anchors or [], "ctrl_pts": anchors or [],
+            }
+
+        cam_shared = make_cam(0, "CAM_SHARED", "TrackingCam", 1, 3)  # shared in G1 and G2
+        cam_fp = make_cam(1, "CAM_FP", "TrackingCam", 1, 1, anchors=[[50.0, 3.0, 10.0], [100.0, 3.0, 10.0], [150.0, 3.0, 10.0]])
+        cam_g2_static = make_cam(1, "CAM_G2_STATIC", "StaticCam", 2, 2)
+        cam_g3_track = make_cam(0, "CAM_G3_TRACK", "TrackingCam", 3, 4)
+        cam_g4_static = make_cam(0, "CAM_G4_STATIC", "StaticCam", 4, 8)
+
+        payload = {
+            **rf2_cam_viewer.empty_studio_payload(1),
+            "loaded": True,
+            "display_name": "Pool Counter Test",
+            "slug": "pool_counter_test",
+            "track_len_m": 500.0,
+            "track_len_exact_m": 500.0,
+            "wp_step_m": step_m,
+            "n_wp": n_wp,
+            "step": 1,
+            "track_xyz": track_wp_xyz,
+            "track_wp_xyz": track_wp_xyz,
+            "track_wp_lr_off": [[0.0, 4.0, 0.0, -4.0] for _ in range(n_wp)],
+            "track_s": track_s,
+            "track_hp": [0] * n_wp,
+            "cams": [cam_shared, cam_fp],
+            "groups": {
+                "1": {"cams": [cam_shared, cam_fp], "overrides": {}},
+                "2": {"cams": [cam_shared, cam_g2_static], "overrides": {}},
+                "3": {"cams": [cam_g3_track], "overrides": {}},
+                "4": {"cams": [cam_g4_static], "overrides": {}},
+            },
+        }
+        html_out = rf2_cam_viewer.render_studio_html(payload)
+        ids = sorted(set(re.findall(r'id="([^"]+)"', html_out)))
+        script_m = re.search(r"<script>\n(.*)\n</script>", html_out, re.S)
+        self.assertIsNotNone(script_m)
+        js_code = script_m.group(1)
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const jsCode = fs.readFileSync(process.argv[2], "utf8");
+const ids = JSON.parse(process.argv[3]);
+
+function makeEl(id) {
+  const listeners = {};
+  const classes = new Set();
+  return {
+    id, value: "", textContent: "", innerHTML: "", title: "", checked: false, disabled: false, dataset: {},
+    style: { display: "" },
+    parentElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    classList: {
+      add(...cs) { for (const c of cs) classes.add(c); },
+      remove(...cs) { for (const c of cs) classes.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) { classes.delete(c); return false; }
+          classes.add(c); return true;
+        }
+        if (force) classes.add(c); else classes.delete(c);
+        return Boolean(force);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setCustomValidity() {}, reportValidity() {}, focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of (listeners[ev] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...payload });
+    },
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, moveTo() {},
+        lineTo() {}, arc() {}, stroke() {}, fill() {}, fillRect() {}, closePath() {}, fillText() {},
+        setLineDash() {},
+      };
+    },
+  };
+}
+const byId = Object.fromEntries(ids.map(id => [id, makeEl(id)]));
+const gbtns = [1, 2, 3, 4].map(g => { const b = makeEl("g" + g); b.dataset = { g: String(g) }; return b; });
+let confirmResult = true;
+const confirmCalls = [];
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, DataView, Float32Array,
+  parseFloat, parseInt, isNaN, isFinite,
+  performance: { now: () => 0 },
+  location: { protocol: "http:" },
+  confirm: (msg) => { confirmCalls.push(String(msg)); return confirmResult; },
+  requestAnimationFrame: () => 1,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  window: { addEventListener() {}, innerWidth: 1200, innerHeight: 800, location: { protocol: "http:" } },
+  document: {
+    hidden: false, activeElement: null, fullscreenElement: null,
+    getElementById(id) { return byId[id] || (byId[id] = makeEl(id)); },
+    querySelectorAll(sel) {
+      if (sel === ".gbtn") return gbtns;
+      return [];
+    },
+    addEventListener() {},
+  },
+};
+sandbox.globalThis = sandbox;
+const ctx = vm.createContext(sandbox);
+vm.runInContext(jsCode, ctx);
+const evalIn = expr => vm.runInContext(expr, ctx);
+
+(async () => {
+  // 1. Initial render: CAM_SHARED (G1+G2) counted once, CAM_FP (3 anchors) counted as 1 TrackingCam,
+  // CAM_G3_TRACK -> total Tracking = 3; CAM_G2_STATIC + CAM_G4_STATIC -> total Static = 2.
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 3/512 (509 free)");
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 2/512 (510 free)");
+  assert.ok(byId.poolCounterBar.title.includes("Shared active cameras deduplicated: 1"));
+  assert.ok(byId.poolCounterBar.title.includes("G1: 2 tracking, 0 static"));
+  assert.ok(byId.poolCounterBar.title.includes("G2: 1 tracking, 1 static"));
+  assert.ok(byId.poolCounterBar.title.includes("G3: 1 tracking, 0 static"));
+  assert.ok(byId.poolCounterBar.title.includes("G4: 0 tracking, 1 static"));
+
+  // 2. Delete & restore via btnDelCam + btnBulkDel / btnBulkRestore
+  sandbox.selectCam(1, false); // CAM_FP
+  byId.btnDelCam.dispatch("click");
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 2/512 (510 free)");
+  byId.btnDelCam.dispatch("click"); // restore
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 3/512 (509 free)");
+
+  evalIn("selectedIdxs = new Set([0, 1]);");
+  byId.btnBulkDel.dispatch("click"); // deletes CAM_SHARED (from G1+G2) and CAM_FP
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 1/512 (511 free)");
+  byId.btnBulkRestore.dispatch("click");
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 3/512 (509 free)");
+
+  // 3. Switch type via ovType (TrackingCam -> StaticCam -> TrackingCam)
+  sandbox.selectCam(1, false);
+  byId.ovType.value = "StaticCam";
+  byId.ovType.dispatch("input");
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 2/512 (510 free)");
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 3/512 (509 free)");
+  byId.ovType.value = "TrackingCam";
+  byId.ovType.dispatch("input");
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 3/512 (509 free)");
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 2/512 (510 free)");
+
+  // 4. Warning class at <= 32 free (480 used -> 32 free)
+  evalIn(`(() => {
+    for (let i = 0; i < 477; i++) {
+      groupCams["3"].push({
+        idx: i + 1, name: "FILL_T_" + i, type: "TrackingCam", group: 3, groups_mask: 4,
+        pos: [0, 5, 0], aim: [0, 1, 0], act: [0, 0, 0], rad: 14, act_wp: 0, seg_s: 0, seg_e: 1,
+        activation_points: [{ act: [0, 0, 0], rad: 14, act_wp: 0 }],
+        km: 0, fov: 35, fov_min: 35, min_fov: 5, max_zoom: 0.1, clip_near: 0.5, clip_far: 10000,
+        flags1: 0, tier: "bank", dy_g: 2, dy_r: 2, h_dist: 10, vis_m: 100, hp_clr: 50,
+        is_hp: false, is_vil: false, fol_hits: 0, mov_rate: 0, anchors: [], ctrl_pts: [],
+      });
+    }
+    refreshPoolCounter();
+  })()`);
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 480/512 (32 free)");
+  assert.strictEqual(byId.poolTrackPill.classList.contains("warn"), true);
+  assert.strictEqual(byId.poolTrackPill.classList.contains("over"), false);
+
+  // Fill TrackingCam up to exactly 512 -> 0 free + "over" class
+  evalIn(`(() => {
+    for (let i = 477; i < 509; i++) {
+      groupCams["3"].push({
+        idx: i + 1, name: "FILL_T_" + i, type: "TrackingCam", group: 3, groups_mask: 4,
+        pos: [0, 5, 0], aim: [0, 1, 0], act: [0, 0, 0], rad: 14, act_wp: 0, seg_s: 0, seg_e: 1,
+        activation_points: [{ act: [0, 0, 0], rad: 14, act_wp: 0 }],
+        km: 0, fov: 35, fov_min: 35, min_fov: 5, max_zoom: 0.1, clip_near: 0.5, clip_far: 10000,
+        flags1: 0, tier: "bank", dy_g: 2, dy_r: 2, h_dist: 10, vis_m: 100, hp_clr: 50,
+        is_hp: false, is_vil: false, fol_hits: 0, mov_rate: 0, anchors: [], ctrl_pts: [],
+      });
+    }
+    refreshPoolCounter();
+  })()`);
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 512/512 (0 free)");
+  assert.strictEqual(byId.poolTrackPill.classList.contains("over"), true);
+  assert.strictEqual(byId.poolTrackPill.classList.contains("warn"), false);
+
+  // 5a. Adding flightpath / map camera at 512 calls confirm(); false aborts, true allows (+1 over)
+  const countBeforeAdd = evalIn("cams.length");
+  confirmResult = false;
+  confirmCalls.length = 0;
+  byId.btnNewFpCam.dispatch("click");
+  assert.strictEqual(confirmCalls.length, 1);
+  assert.strictEqual(evalIn("cams.length"), countBeforeAdd);
+
+  await sandbox.createCameraAt(120, 15);
+  assert.strictEqual(confirmCalls.length, 2);
+  assert.strictEqual(evalIn("cams.length"), countBeforeAdd);
+
+  confirmResult = true;
+  byId.btnNewFpCam.dispatch("click");
+  assert.strictEqual(confirmCalls.length, 3);
+  assert.strictEqual(evalIn("cams.length"), countBeforeAdd + 1);
+  assert.strictEqual(byId.poolTrackPill.textContent, "Tracking: 513/512 (+1 over)");
+  assert.strictEqual(byId.poolTrackPill.classList.contains("over"), true);
+
+  // 5b. Switching ovType to StaticCam when StaticCam === 512 calls confirm(); false reverts, true allows
+  evalIn(`(() => {
+    for (let i = 0; i < 510; i++) {
+      groupCams["4"].push({
+        idx: i + 1, name: "FILL_S_" + i, type: "StaticCam", group: 4, groups_mask: 8,
+        pos: [0, 5, 0], aim: [0, 1, 0], act: [0, 0, 0], rad: 14, act_wp: 0, seg_s: 0, seg_e: 1,
+        activation_points: [{ act: [0, 0, 0], rad: 14, act_wp: 0 }],
+        km: 0, fov: 35, fov_min: 35, min_fov: 5, max_zoom: 0.1, clip_near: 0.5, clip_far: 10000,
+        flags1: 0, tier: "static", dy_g: 2, dy_r: 2, h_dist: 10, vis_m: 100, hp_clr: 50,
+        is_hp: false, is_vil: false, fol_hits: 0, mov_rate: 0, anchors: [], ctrl_pts: [],
+      });
+    }
+    refreshPoolCounter();
+  })()`);
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 512/512 (0 free)");
+
+  sandbox.selectCam(1, false); // CAM_FP (TrackingCam)
+  confirmResult = false;
+  confirmCalls.length = 0;
+  byId.ovType.value = "StaticCam";
+  byId.ovType.dispatch("input");
+  assert.strictEqual(confirmCalls.length, 1);
+  assert.strictEqual(byId.ovType.value, "TrackingCam");
+  assert.strictEqual(evalIn("cams[1].type"), "TrackingCam");
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 512/512 (0 free)");
+
+  confirmResult = true;
+  byId.ovType.value = "StaticCam";
+  byId.ovType.dispatch("input");
+  assert.strictEqual(confirmCalls.length, 2);
+  assert.strictEqual(evalIn("cams[1].type"), "StaticCam");
+  assert.strictEqual(byId.poolStaticPill.textContent, "Static: 513/512 (+1 over)");
+  assert.strictEqual(byId.poolStaticPill.classList.contains("over"), true);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_path = pathlib.Path(td) / "studio_pool_counter.js"
+            h_path = pathlib.Path(td) / "harness.js"
+            js_path.write_text(js_code, encoding="utf-8")
+            h_path.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([node_exe, str(h_path), str(js_path), json.dumps(ids)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_helicam_multi_activation_points_cover_full_flightpath(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            geom = rf2_gmt.build_or_load_track_geometry(layout.scn_path, layout.gmt_dirs, layout.cache_dir / "geom_cache.npz")
+            village = rf2_cam_gen.detect_village_mask(track, geom)
+            ref_world = np.empty((0, 3), dtype=np.float64)
+
+            def assert_signed_distance_flightpaths(cams: list[rf2_cam_gen.PlacedCam]) -> None:
+                anchors: list[tuple[int, np.ndarray, float]] = []
+                for ci, cam in enumerate(cams):
+                    for pt in rf2_cam_gen.activation_points_for_cam(cam):
+                        anchors.append((ci, pt.pos, float(pt.radius)))
+                act_pos = np.asarray([a[1] for a in anchors], dtype=np.float64)
+                act_rad = np.asarray([a[2] for a in anchors], dtype=np.float64)
+                act_cam = np.asarray([a[0] for a in anchors], dtype=np.int32)
+                for ci, cam in enumerate(cams):
+                    if cam.tier != "helicam":
+                        continue
+                    self.assertEqual(len(cam.activation_points), 3, cam.name)
+                    for sample_pt in (cam.control_points[0], cam.control_points[len(cam.control_points) // 2], cam.control_points[-1]):
+                        d_xz = (track.pts[:, 0] - sample_pt[0]) ** 2 + (track.pts[:, 2] - sample_pt[2]) ** 2
+                        wi = int(np.argmin(d_xz))
+                        car = track.pts[wi]
+                        scores = np.linalg.norm(act_pos - car[None, :], axis=1) - act_rad
+                        winner = int(act_cam[int(np.argmin(scores))])
+                        self.assertEqual(winner, ci, f"{cam.name} lost ownership at wp={wi} during its flightpath")
+
+            # 1. Full helicam preset
+            heli_cams, _ = rf2_cam_gen.generate_preset_group(
+                track, geom, ref_world, village, preset="helicam", target_group=2, target_count=3
+            )
+            self.assertEqual(len(heli_cams), 3)
+            for c in heli_cams:
+                self.assertEqual(len(c.activation_points), 3)
+                wps = [p.wp_idx for p in c.activation_points]
+                d1 = (wps[1] - wps[0]) % len(track.pts)
+                d2 = (wps[2] - wps[1]) % len(track.pts)
+                self.assertGreater(d1, 0)
+                self.assertGreater(d2, 0)
+                blk = rf2_cam_gen.format_cam_block(c)
+                self.assertEqual(blk.count("ActivationLocation="), 3)
+                self.assertEqual(blk.count("ActivationRadius="), 3)
+
+            heli_path = root / "heli_multi.cam"
+            rf2_cam_gen.write_cam_file(layout.cam_path, heli_path, heli_cams, target_group=2)
+            reloaded = rf2_cam_gen.parse_cam_group_to_placed(heli_path, track, 2, geom=geom)
+            self.assertEqual([len(c.activation_points) for c in reloaded], [3, 3, 3])
+            assert_signed_distance_flightpaths(reloaded)
+
+            audit_heli = rf2_cam_gen.audit_cam_group(heli_path, track, 2, geom=geom)
+            for lname in ("left", "center", "right"):
+                self.assertEqual(audit_heli["lines"][lname]["missed"], 0, lname)
+                self.assertEqual(audit_heli["lines"][lname]["monotonic_violations"], 0, lname)
+            self.assertEqual(audit_heli["swap_risk_camera_count"], 0, audit_heli.get("swap_risk_details"))
+
+            # 2. TV + Helicam preset
+            mix_cams, _ = rf2_cam_gen.generate_preset_group(
+                track, geom, ref_world, village, preset="tv_helicam", target_group=3, target_count=8, helicam_ratio=0.35
+            )
+            self.assertTrue(any(c.tier == "helicam" and len(c.activation_points) == 3 for c in mix_cams))
+            assert_signed_distance_flightpaths(mix_cams)
+            mix_path = root / "mix_multi.cam"
+            rf2_cam_gen.write_cam_file(layout.cam_path, mix_path, mix_cams, target_group=3)
+            audit_mix = rf2_cam_gen.audit_cam_group(mix_path, track, 3, geom=geom)
+            for lname in ("left", "center", "right"):
+                self.assertEqual(audit_mix["lines"][lname]["missed"], 0, lname)
+
+            # 3. Selected-sector regeneration with helicam
+            tv_cams, _ = rf2_cam_gen.generate_preset_group(
+                track, geom, ref_world, village, preset="tv", target_group=4, target_count=8
+            )
+            sel_names = {tv_cams[4].name, tv_cams[5].name, tv_cams[6].name}
+            merged, new_names, _ = rf2_cam_gen.regenerate_selected_sectors(
+                track, geom, tv_cams, sel_names, ref_world, village, preset="helicam", target_group=4, target_count=1
+            )
+            self.assertTrue(any(c.tier == "helicam" and c.name in new_names and len(c.activation_points) == 3 for c in merged))
+            assert_signed_distance_flightpaths(merged)
+            part_path = root / "part_multi.cam"
+            rf2_cam_gen.write_cam_file(layout.cam_path, part_path, merged, target_group=4)
+            audit_part = rf2_cam_gen.audit_cam_group(part_path, track, 4, geom=geom)
+            for lname in ("left", "center", "right"):
+                self.assertEqual(audit_part["lines"][lname]["missed"], 0, lname)
+
+            # 4. Studio JS contiguous playback helper present
+            html = rf2_cam_viewer.render_studio_html(rf2_cam_viewer.empty_studio_payload(active_group=2))
+            self.assertIn("getContiguousCameraSegment", html)
+
+    def test_update_timing_xsector_gmts_relocates_meshes_and_preserves_normals_and_tail(self) -> None:
+        def make_xsector_gmt3(center_x: float, center_y: float, center_z: float, width: float = 12.0) -> bytes:
+            # Plane initially facing +Z (tri0_cross = (0,0,+1) along travel_tang, vnorm = (0,0,-1) facing oncoming car)
+            hw = width * 0.5
+            verts = np.array(
+                [
+                    [center_x + hw, center_y + 12.5, center_z],
+                    [center_x - hw, center_y + 12.5, center_z],
+                    [center_x - hw, center_y - 12.5, center_z],
+                    [center_x + hw, center_y - 12.5, center_z],
+                ],
+                dtype=np.float64,
+            )
+            tris = np.array([[0, 1, 2], [2, 3, 0]], dtype=np.uint16)
+            nv = 4
+            ni = 6
+            stride = 96
+            n_floats = stride // 4
+            v_buf = np.zeros((nv, n_floats), dtype=np.float32)
+            v_buf[:, :3] = verts.astype(np.float32)
+            v_buf[:, 3:6] = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+
+            nsub = 1
+            nfaces = 2
+            nnorm = 1
+            face_start = 888 + nsub * 156
+            norm_start = face_start + nfaces * 32
+            vert_start = norm_start + nnorm * 16
+            idx_start = vert_start + nv * stride
+            end_off = idx_start + ni * 2
+            tail = b"\x01\x00\x00\x00MAT_TIMING_TEST\x00\xab\xcd\xef"
+
+            hdr = bytearray(vert_start)
+            struct.pack_into("<2I", hdr, 0, end_off - 4, 0x04000000)
+            bmin = verts.min(axis=0)
+            bmax = verts.max(axis=0)
+            ctr = 0.5 * (bmin + bmax)
+            rad = float(np.max(np.linalg.norm(verts - ctr[None, :], axis=1)))
+            corners = [
+                (bmin[0], bmin[1], bmin[2]),
+                (bmin[0], bmax[1], bmin[2]),
+                (bmax[0], bmax[1], bmin[2]),
+                (bmax[0], bmin[1], bmin[2]),
+                (bmin[0], bmin[1], bmax[2]),
+                (bmin[0], bmax[1], bmax[2]),
+                (bmax[0], bmax[1], bmax[2]),
+                (bmax[0], bmin[1], bmax[2]),
+            ]
+            for box_off in (8, 104):
+                for ci, (cx, cy, cz) in enumerate(corners):
+                    struct.pack_into("<3f", hdr, box_off + ci * 12, cx, cy, cz)
+            struct.pack_into("<6f", hdr, 200, float(bmin[0]), float(bmin[1]), float(bmin[2]), float(bmax[0]), float(bmax[1]), float(bmax[2]))
+            struct.pack_into("<f3f3f", hdr, 224, rad, float(ctr[0]), float(ctr[1]), float(ctr[2]), float(ctr[0]), float(ctr[1]), float(ctr[2]))
+
+            struct.pack_into("<10I", hdr, 316, nv, vert_start - 4, ni, idx_start - 4, nsub, 968, nfaces, face_start - 4, nnorm, norm_start - 4)
+            struct.pack_into("<4I", hdr, 888, 0, nv, 0, ni)
+            struct.pack_into("<4I", hdr, 888 + 24, 0, 0, 0, 0)
+
+            for fi, (i0, i1, i2) in enumerate(tris):
+                f_off = face_start + fi * 32
+                fv = verts[[i0, i1, i2]]
+                fc = fv.mean(axis=0)
+                fr = float(np.max(np.linalg.norm(fv - fc[None, :], axis=1)))
+                struct.pack_into("<3H", hdr, f_off, int(i0), int(i1), int(i2))
+                struct.pack_into("<3f", hdr, f_off + 16, float(fc[0]), float(fc[1]), float(fc[2]))
+                struct.pack_into("<f", hdr, f_off + 28, fr)
+            struct.pack_into("<3fI", hdr, norm_start, 0.0, 0.0, -1.0, 1)
+
+            return bytes(hdr) + v_buf.tobytes() + tris.tobytes() + tail
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            track_dir, _ = _build_synthetic_circuit(root)
+            layout = rf2_tracks.select_single_layout(track_dir, cache_root=root / "cache")
+            track = rf2_cam_gen.parse_aiw_main_branch(layout.aiw_path)
+            gmt_dir = layout.gmt_dirs[0]
+
+            # Write timing GMTs (including custom layout filename xsector2s.gmt)
+            xs1_orig = make_xsector_gmt3(0.0, 0.0, -20.0, width=10.0)
+            xs2_orig = make_xsector_gmt3(0.0, 0.0, -40.0, width=10.0)
+            xf_orig = make_xsector_gmt3(0.0, 0.0, 0.0, width=18.0)
+            (gmt_dir / "xsector1.gmt").write_bytes(xs1_orig)
+            (gmt_dir / "xsector2s.gmt").write_bytes(xs2_orig)
+            (gmt_dir / "xfinish.gmt").write_bytes(xf_orig)
+
+            # Append Render=False timing instances to SCN (matching real rF2 SCNs)
+            scn_txt = layout.scn_path.read_text(encoding="latin-1")
+            scn_txt += (
+                "\nInstance=xfinish\n{\n  Render=False\n  MeshFile=xfinish.gmt CollTarget=True HATTarget=False\n}\n"
+                "Instance=xsector1\n{\n  Render=False\n  MeshFile=xsector1.gmt CollTarget=True HATTarget=False\n}\n"
+                "Instance=xsector2\n{\n  Render=False\n  MeshFile=xsector2s.gmt CollTarget=True HATTarget=False\n}\n"
+            )
+            layout.scn_path.write_text(scn_txt, encoding="latin-1")
+
+            # Choose waypoints with clearly different headings around the loop
+            sf_wp, s2_wp, s3_wp = 0, 40, 100
+            res = rf2_gmt.update_timing_xsector_gmts(
+                layout.scn_path,
+                layout.gmt_dirs,
+                track,
+                (sf_wp, s2_wp, s3_wp),
+                update_finish=False,
+                make_backup=True,
+            )
+            self.assertEqual(res["warnings"], [])
+            self.assertEqual([u["filename"] for u in res["updated"]], ["xsector1.gmt", "xsector2s.gmt"])
+            self.assertTrue((gmt_dir / "xsector1.gmt.bak").exists())
+            self.assertTrue((gmt_dir / "xsector2s.gmt.bak").exists())
+            # xfinish must remain untouched when update_finish=False
+            self.assertEqual((gmt_dir / "xfinish.gmt").read_bytes(), xf_orig)
+            self.assertFalse((gmt_dir / "xfinish.gmt.bak").exists())
+
+            for fname, wp_idx in (("xsector1.gmt", s2_wp), ("xsector2s.gmt", s3_wp)):
+                gp = gmt_dir / fname
+                patched = gp.read_bytes()
+                self.assertEqual(patched[-len(b"\x01\x00\x00\x00MAT_TIMING_TEST\x00\xab\xcd\xef"):], b"\x01\x00\x00\x00MAT_TIMING_TEST\x00\xab\xcd\xef")
+
+                v_raw, tris, stride = rf2_gmt._read_gmt_raw_buffers(gp)
+                verts = v_raw[:, :3]
+                bmin, bmax = rf2_gmt.read_gmt_bbox(gp)
+                self.assertTrue(np.allclose(bmin, verts.min(axis=0), atol=1e-4))
+                self.assertTrue(np.allclose(bmax, verts.max(axis=0), atol=1e-4))
+
+                # Center X/Z matches target waypoint; width widened to >= 20m
+                ctr_xz = verts.mean(axis=0)[[0, 2]]
+                self.assertTrue(np.allclose(ctr_xz, track.pts[wp_idx, [0, 2]], atol=0.1))
+                xz_width = float(np.linalg.norm(verts.max(axis=0)[[0, 2]] - verts.min(axis=0)[[0, 2]]))
+                self.assertGreaterEqual(xz_width, 19.9)
+
+                # Travel tangent alignment: tri0_cross along +tang, vertex normal opposite -tang
+                t_xz = np.array([track.tang[wp_idx, 0], 0.0, track.tang[wp_idx, 2]])
+                t_xz /= np.linalg.norm(t_xz)
+                v0, v1, v2 = verts[tris[0, 0]], verts[tris[0, 1]], verts[tris[0, 2]]
+                fn = np.cross(v1 - v0, v2 - v0)
+                fn /= np.linalg.norm(fn)
+                self.assertGreater(float(np.dot(fn, t_xz)), 0.99)
+                self.assertLess(float(np.dot(v_raw[0, 3:6], t_xz)), -0.99)
+
+                # Collision face centroid and face normal table also updated
+                face_start = 888 + 156
+                norm_start = face_start + 2 * 32
+                f_ctr = np.array(struct.unpack_from("<3f", patched, face_start + 16))
+                expected_f_ctr = verts[tris[0]].mean(axis=0)
+                self.assertTrue(np.allclose(f_ctr, expected_f_ctr, atol=1e-3))
+                f_norm = np.array(struct.unpack_from("<3f", patched, norm_start))
+                self.assertLess(float(np.dot(f_norm, t_xz)), -0.99)
+
+            # Now test update_finish=True when S/F changes
+            res_sf = rf2_gmt.update_timing_xsector_gmts(
+                layout.scn_path,
+                layout.gmt_dirs,
+                track,
+                (5, s2_wp, s3_wp),
+                update_finish=True,
+                make_backup=True,
+            )
+            self.assertEqual([u["object"] for u in res_sf["updated"]], ["xfinish", "xsector1", "xsector2"])
+            self.assertTrue((gmt_dir / "xfinish.gmt.bak").exists())
+            xf_verts, _ = rf2_gmt.read_gmt_mesh(gmt_dir / "xfinish.gmt")
+            self.assertTrue(np.allclose(xf_verts.mean(axis=0)[[0, 2]], track.pts[5, [0, 2]], atol=0.1))
+
 
 if __name__ == "__main__":
     unittest.main()
